@@ -83,3 +83,16 @@ class PublicLookupResponse(BaseModel):
     """Top-level response for GET /api/public/certificates."""
 
     results: list[PublicCertificateResult]
+
+
+class AdminDownloadResponse(BaseModel):
+    """Response for admin's per-certificate download endpoint.
+
+    Distinct from PublicCertificateResult: admins can preview any
+    certificate regardless of visibility flags, so this skips the
+    semester_label / DNI fields the public surface shows alongside
+    the URL. The admin already has full row context in the table.
+    """
+
+    download_url: str
+    expires_at: datetime

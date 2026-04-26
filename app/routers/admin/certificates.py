@@ -13,6 +13,7 @@ from app.database import get_session
 from app.errors import ConflictError, NotFoundError, ValidationError
 from app.models import PublicCertificate, Semester
 from app.schemas.certificate import (
+    AdminDownloadResponse,
     CertificateBulkDeleteRequest,
     CertificateBulkResponse,
     CertificateBulkVisibilityRequest,
@@ -27,6 +28,7 @@ from app.services.drive_importer import (
 )
 from app.services.gcs_client import (
     delete_prefix as gcs_delete_prefix,
+    generate_signed_url as gcs_generate_signed_url,
     object_exists as gcs_object_exists,
     upload_bytes as gcs_upload_bytes,
 )
@@ -148,6 +150,40 @@ async def upload_certificate(
     await session.commit()
     await session.refresh(cert)
     return CertificateUploadResponse.model_validate(cert)
+
+
+@router.get(
+    "/{certificate_id}/download",
+    response_model=AdminDownloadResponse,
+)
+async def download_certificate(
+    certificate_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> AdminDownloadResponse:
+    """Admin signed-URL download — bypasses public visibility filters.
+
+    Distinct from the public lookup endpoint:
+      - Public flow filters by semester.status='active' AND
+        semester.is_visible AND certificate.is_visible. An admin
+        previewing what they're about to hide or delete needs to
+        see the file regardless.
+      - The endpoint requires admin auth (handled at router level)
+        and returns the same V4 signed URL with the same 15-minute
+        TTL as the public flow, so on the GCS side the request is
+        indistinguishable.
+    """
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+
+    cert = await session.get(PublicCertificate, certificate_id)
+    if cert is None:
+        raise NotFoundError(f"Certificate {certificate_id} not found")
+
+    url = await asyncio.to_thread(gcs_generate_signed_url, cert.gcs_path)
+    expires_at = datetime.now(timezone.utc) + timedelta(
+        minutes=settings.signed_url_expiry_minutes
+    )
+    return AdminDownloadResponse(download_url=url, expires_at=expires_at)
 
 
 @router.patch("/{certificate_id}", response_model=CertificateResponse)
