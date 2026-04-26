@@ -29,10 +29,18 @@ def get_bucket() -> storage.Bucket:
 
     The client is cached at module level for the life of the process.
     `google-cloud-storage`'s Client is thread-safe and reusable.
+
+    Credentials are passed explicitly so the client and generate_signed_url
+    share the same credential chain. Without this, the client builds its
+    own ADC credentials internally, which can diverge from what we hold.
     """
     global _client
     if _client is None:
-        _client = storage.Client(project=settings.gcp_project_id)
+        credentials, _ = google_auth_default()
+        _client = storage.Client(
+            project=settings.gcp_project_id,
+            credentials=credentials,
+        )
     return _client.bucket(settings.gcs_bucket_name)
 
 
@@ -147,12 +155,29 @@ def generate_signed_url(gcs_path: str, expiry_minutes: int | None = None) -> str
     blob = bucket.blob(gcs_path)
 
     credentials, _ = google_auth_default()
-    credentials.refresh(GoogleAuthRequest())
+
+    # On Cloud Run, credentials is compute_engine.Credentials — it has
+    # service_account_email and can be refreshed directly.
+    #
+    # Locally with impersonated ADC, credentials is
+    # impersonated_credentials.Credentials wrapping user OAuth2 creds.
+    # Refreshing the impersonated wrapper calls IAM generateAccessToken,
+    # which fails when the ADC file specifies no target_scopes (INVALID_ARGUMENT).
+    # The fix: use the underlying source credentials (the user's OAuth2 token)
+    # to authorize the signBlob call. The user holds
+    # roles/iam.serviceAccountTokenCreator on the service account, so their
+    # token is accepted by IAM signBlob. The impersonated credentials'
+    # service_account_email still identifies whose key does the actual signing.
+    #
+    # On Cloud Run there is no source_credentials attribute, so getattr falls
+    # through to the credentials object itself — same code path, no branch.
+    signing_credentials = getattr(credentials, "source_credentials", credentials)
+    signing_credentials.refresh(GoogleAuthRequest())
 
     return blob.generate_signed_url(
         version="v4",
         expiration=datetime.timedelta(minutes=expiry_minutes),
         method="GET",
         service_account_email=getattr(credentials, "service_account_email", None),
-        access_token=credentials.token,
+        access_token=signing_credentials.token,
     )
