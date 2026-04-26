@@ -171,7 +171,9 @@ def generate_signed_url(gcs_path: str, expiry_minutes: int | None = None) -> str
     #
     # On Cloud Run there is no source_credentials attribute, so getattr falls
     # through to the credentials object itself — same code path, no branch.
-    signing_credentials = getattr(credentials, "source_credentials", credentials)
+    # google-auth 2.x does not expose source_credentials as a public property;
+    # the backing attribute is _source_credentials.
+    signing_credentials = getattr(credentials, "_source_credentials", credentials)
     signing_credentials.refresh(GoogleAuthRequest())
 
     return blob.generate_signed_url(
