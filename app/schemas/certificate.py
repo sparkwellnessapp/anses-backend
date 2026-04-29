@@ -18,6 +18,7 @@ class CertificateUploadResponse(BaseModel):
     is_visible: bool
     file_size: int
     created_at: datetime
+    updated_at: datetime
 
 
 class CertificateResponse(BaseModel):
@@ -33,6 +34,7 @@ class CertificateResponse(BaseModel):
     is_visible: bool
     file_size: int
     created_at: datetime
+    updated_at: datetime
 
 
 class CertificateUpdate(BaseModel):

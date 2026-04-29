@@ -34,11 +34,11 @@ async def _run_import_job(job_id: uuid.UUID) -> None:
     """
     # Late imports keep the request hot path light and avoid pulling
     # google-api-python-client into modules that don't need it.
-    from app.services.drive_importer import DriveImporter, build_drive_service
+    from app.services.drive_importer import DriveImporter, get_drive_credentials
 
-    drive_service = build_drive_service()
+    credentials = get_drive_credentials()
     importer = DriveImporter(
-        drive_service=drive_service,
+        credentials=credentials,
         session_factory=SessionLocal,
     )
     await importer.run(job_id)

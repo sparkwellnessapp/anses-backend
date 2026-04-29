@@ -10,6 +10,8 @@ from app.models.base import Base
 from app.models.import_job import ImportJob, ImportJobMode, ImportJobStatus
 from app.models.public_certificate import CertificateSource, PublicCertificate
 from app.models.semester import Semester, SemesterStatus
+from app.models.sign_job import SignJob, SignJobMode
+from app.models.signature import Signature
 
 __all__ = [
     "Base",
@@ -20,4 +22,7 @@ __all__ = [
     "ImportJob",
     "ImportJobStatus",
     "ImportJobMode",
+    "Signature",
+    "SignJob",
+    "SignJobMode",
 ]

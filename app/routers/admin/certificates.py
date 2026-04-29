@@ -3,11 +3,12 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import require_admin
+from app.routers.admin.audit import log_visibility_change
 from app.config import settings
 from app.database import get_session
 from app.errors import ConflictError, NotFoundError, ValidationError
@@ -164,9 +165,8 @@ async def download_certificate(
 
     Distinct from the public lookup endpoint:
       - Public flow filters by semester.status='active' AND
-        semester.is_visible AND certificate.is_visible. An admin
-        previewing what they're about to hide or delete needs to
-        see the file regardless.
+        certificate.is_visible. An admin previewing what they're
+        about to hide or delete needs to see the file regardless.
       - The endpoint requires admin auth (handled at router level)
         and returns the same V4 signed URL with the same 15-minute
         TTL as the public flow, so on the GCS side the request is
@@ -191,12 +191,25 @@ async def update_certificate(
     certificate_id: uuid.UUID,
     body: CertificateUpdate,
     session: Annotated[AsyncSession, Depends(get_session)],
+    request: Request,
+    actor: Annotated[str, Depends(require_admin)],
 ) -> CertificateResponse:
     cert = await session.get(PublicCertificate, certificate_id)
     if cert is None:
         raise NotFoundError(f"Certificate {certificate_id} not found")
 
     data = body.model_dump(exclude_unset=True)
+
+    if "is_visible" in data:
+        log_visibility_change(
+            entity_type="certificate",
+            entity_id=str(certificate_id),
+            from_value=cert.is_visible,
+            to_value=data["is_visible"],
+            actor=actor,
+            request_id=request.headers.get("x-request-id", str(uuid.uuid4())),
+        )
+
     for field, value in data.items():
         setattr(cert, field, value)
 
@@ -209,10 +222,15 @@ async def update_certificate(
 async def bulk_update_visibility(
     body: CertificateBulkVisibilityRequest,
     session: Annotated[AsyncSession, Depends(get_session)],
+    request: Request,
+    actor: Annotated[str, Depends(require_admin)],
 ) -> CertificateBulkResponse:
     """Bulk visibility toggle.
 
     Single UPDATE statement; affects only the rows whose IDs match.
+    from_value is logged as None — a pre-fetch would add an extra round
+    trip for every bulk call. The to_value + IDs are sufficient to
+    reconstruct what happened.
     """
     stmt = (
         PublicCertificate.__table__.update()
@@ -221,6 +239,18 @@ async def bulk_update_visibility(
     )
     result = await session.execute(stmt)
     await session.commit()
+
+    request_id = request.headers.get("x-request-id", str(uuid.uuid4()))
+    for cert_id in body.ids:
+        log_visibility_change(
+            entity_type="certificate",
+            entity_id=str(cert_id),
+            from_value=None,
+            to_value=body.is_visible,
+            actor=actor,
+            request_id=request_id,
+        )
+
     return CertificateBulkResponse(affected=result.rowcount or 0)
 
 

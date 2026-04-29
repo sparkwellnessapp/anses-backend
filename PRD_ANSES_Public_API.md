@@ -1,8 +1,8 @@
 # PRD: ANSES Public Certificate Distribution System
 
 **Repo:** `anses-public-api` (backend) + `anses-public-frontend` (frontend)
-**Status:** Draft v1
-**Last updated:** April 24, 2026
+**Status:** Draft v3 — revised visibility model (cert-level wins; semester-level becomes a bulk cascade)
+**Last updated:** April 27, 2026
 
 ---
 
@@ -18,10 +18,11 @@
 8. [API Design](#8-api-design)
 9. [Core Services](#9-core-services)
 10. [Frontend](#10-frontend)
-11. [Security](#11-security)
-12. [Configuration & Environment](#12-configuration--environment)
-13. [Infrastructure & Costs](#13-infrastructure--costs)
-14. [Build Roadmap](#14-build-roadmap)
+11. [Pipeline Integration (Webhook)](#11-pipeline-integration-webhook)
+12. [Security](#12-security)
+13. [Configuration & Environment](#13-configuration--environment)
+14. [Infrastructure & Costs](#14-infrastructure--costs)
+15. [Build Roadmap](#15-build-roadmap)
 
 ---
 
@@ -58,14 +59,14 @@ Bundling them creates complection: every public lookup request carries the menta
 
 ## 2. Solution
 
-One sentence: **An admin imports a semester's PDFs from Google Drive into Google Cloud Storage, and a public web page lets any Argentine citizen retrieve their certificate by entering their DNI.**
+One sentence: **An admin imports a semester's PDFs from Google Drive into Google Cloud Storage — typically auto-triggered by the pipeline webhook on batch completion — and a public web page lets any Argentine citizen retrieve their certificate by entering their DNI.**
 
 Four capabilities:
 
-1. **Import** — Admin points the system at a Drive folder; system recursively downloads all PDFs and uploads them to GCS under a semester key, registering each in the database.
+1. **Import** — System pulls all PDFs from a Drive folder, uploads them to GCS under a semester key, and registers each in the database. Triggered by the pipeline webhook (default) or the admin UI (manual override).
 2. **Lookup** — Public citizen enters DNI on a web page; system returns a time-limited signed download URL for their certificate.
 3. **Manage visibility** — Admin can hide a whole semester or a single certificate from public view without deleting data.
-4. **Lifecycle** — Semester transitions (active → inactive → deleted) are driven by calendar and admin actions, not manual bookkeeping.
+4. **Lifecycle** — Semester transitions (active → inactive → deleted) are driven automatically by the pipeline webhook (or by admin actions), not manual bookkeeping.
 
 ---
 
@@ -99,6 +100,7 @@ Four capabilities:
 | GCS bucket `anses-certificates` | Shared | Different path prefixes: `public/` (this repo) vs. `signed/`, `unsigned/`, `zips/` (pipeline) |
 | Service account `anses-backend@...` | Shared | Already has `Storage Object Admin` and `cloudsql.client` |
 | GCP project `agentinian-consulate-in-israel` | Shared | Same project, different Cloud Run services |
+| Internal webhook secret (`anses_internal_webhook_secret`) | Shared | Held by all 3 local pipeline machines + this Cloud Run service. Authenticates the pipeline → public_api batch-completed notification (see §11). |
 
 ---
 
@@ -127,34 +129,37 @@ Four capabilities:
 │  │         512 MB RAM, 1 CPU, scale 0–3         │      │
 │  │                                              │      │
 │  │   REST API ─── DriveImporter ───┐            │      │
-│  │                SemesterService  │            │      │
-│  │                GCSClient        │            │      │
-│  └──────┬──────────┬───────────────┼────────────┘      │
+│  │      ▲         SemesterService  │            │      │
+│  │      │         GCSClient        │            │      │
+│  │      │                          │            │      │
+│  │      │ POST /api/internal/      │            │      │
+│  │      │ batch-completed          │            │      │
+│  │      │ (Bearer-authenticated)   │            │      │
+│  └──────┼──────────┬───────────────┼────────────┘      │
 │         │          │               │                   │
-│         ▼          ▼               ▼                   │
-│   Cloud SQL    GCS Bucket     Secret Manager           │
-│   (Postgres)   (PDFs +        (JWT secret,             │
-│   shared       signed URLs)   admin password hash)     │
-│   instance)                                            │
-│                    │                                   │
-│                    │                                   │
-│                    ▼                                   │
-│            Google Drive API                            │
-│       (read-only, service account auth)                │
-└────────────────────────────────────────────────────────┘
-                     ▲
-                     │ folder shared with service account
-┌────────────────────┴───────────────────────────────────┐
-│            Consulate's Google Drive                    │
-│    Certificados de Supervivencia/                      │
-│      └── 2026/                                         │
-│          └── I SEMESTRE 2026/                          │
-│              ├── DNI 00.000.001 a 01.999.999/          │
-│              │   ├── 01.234.567.pdf                    │
-│              │   └── ...                               │
-│              ├── DNI 02.000.000 a 03.999.999/          │
-│              └── ...                                   │
-└────────────────────────────────────────────────────────┘
+│         │          ▼               ▼                   │
+│         │     Cloud SQL     GCS Bucket                  │
+│         │     (Postgres)    (PDFs + signed URLs)        │
+│         │     shared        │                           │
+│         │     instance)     │                           │
+│         │                   ▼                           │
+│         │           Google Drive API                    │
+│         │      (read-only, service account auth)        │
+└─────────┼──────────────────┬─────────────────────────┬─┘
+          │                  │                         │
+          │ webhook on       │ folder shared           │
+          │ batch completion │ with service account    │
+          │                  │                         │
+   ┌──────┴────────┐         ▼                         │
+   │  3 LOCAL      │  ┌─────────────────────────────┐  │
+   │  CONSUL PCs   │  │  Consulate's Google Drive   │  │
+   │  (anses-      │  │  Certificados de            │  │
+   │   backend     │  │   Supervivencia/            │  │
+   │   pipeline)   │  │    └── 2026/                │  │
+   └───────────────┘  │        └── I SEMESTRE 2026/ │◀─┘
+                      │            └── DNI 00.000…/ │
+                      │                └── *.pdf    │
+                      └─────────────────────────────┘
 ```
 
 ### 4.2 Tech Choices with Reasoning
@@ -208,7 +213,7 @@ semesters
 
 **Why a string PK instead of UUID?** The semester identifier is a natural key with semantic meaning (`2026-S1`), used in GCS paths, UI URLs, and admin mental models. UUIDs would obscure this without gaining anything. Collisions are impossible — there is exactly one `2026-S1` in human history.
 
-**Why both `status` and `is_visible`?** They answer different questions. `status` is a lifecycle state (where in its life is this semester?). `is_visible` is an admin override (is this publicly accessible right now, regardless of lifecycle?). Example: a new semester might be imported but temporarily hidden until the consulate officially announces it — `status='active'`, `is_visible=false`. Merging them into one field conflates two independent axes.
+**Why both `status` and `is_visible`?** They answer different questions. `status` is the lifecycle state (where in its life is this semester?). `is_visible` is the *current setting of the semester-level bulk switch* — toggling it cascades the same value to every cert in the semester (see §5.2). Storing it on the semester row preserves the admin's last bulk-action intent and supports the cascade-on-change rule (a PATCH that doesn't change the value is a no-op, no cascade fires). It is **not** read by the public lookup query — the cert-level `is_visible` is the sole determinant of public visibility. See §5.2 for the full predicate and §8.2 for cascade behavior.
 
 **Why `drive_folder_id` on the semester?** Allows re-imports without re-entering the folder ID. Audit trail of where data came from.
 
@@ -240,9 +245,30 @@ public_certificates
 ```
 certificate is publicly available
   ⇔ semester.status = 'active'
-  ∧ semester.is_visible = TRUE
   ∧ certificate.is_visible = TRUE
 ```
+
+**Why is `semester.is_visible` not in the predicate?** The cert-level field is the sole determinant of public visibility. The semester-level toggle exists as a bulk-action affordance: when the admin flips `semester.is_visible`, the new value cascades onto `certificate.is_visible` for every cert in that semester, in the same DB transaction (see §8.2). This means the admin can hide an entire semester with one click, then surgically expose one cert (e.g., for a citizen who lost their certificate from an old semester) by flipping that single cert's `is_visible` back to `TRUE`. The cert-level override survives until the next semester-level flip, at which point the cascade overwrites it — accepted behavior, since the consulate's workflow doesn't re-flip old semesters in practice.
+
+The earlier model used an AND of all three fields (`semester.status='active' ∧ semester.is_visible ∧ cert.is_visible`). That made the semester-level switch a hard master kill switch, which prevented surgical per-cert exposure of certs in a hidden semester — the use case the consulate actually needed.
+
+**Pre-deploy data audit (one-time, on transition to this model).** Under the old AND-predicate, a cert with `is_visible=TRUE` could be hidden by its semester having `is_visible=FALSE`. Under the new predicate, that same cert becomes publicly available. **Any deploy of this change must first audit the DB for at-risk rows:**
+
+```sql
+SELECT s.id, COUNT(c.id) AS at_risk_certs
+FROM semesters s
+JOIN public_certificates c ON c.semester_id = s.id
+WHERE s.is_visible = FALSE AND c.is_visible = TRUE
+GROUP BY s.id;
+```
+
+Any rows returned represent certs that will become unexpectedly public after the migration. The cascade behavior in the new PATCH handler ensures consistency *going forward*, but doesn't retroactively reconcile pre-existing inconsistent state. Resolution paths, in order of preference:
+
+1. **Reconcile to the semester's stated visibility** (most common case): run a one-time `UPDATE public_certificates SET is_visible=FALSE WHERE semester_id IN (<list of hidden semesters>)`. This makes the cert rows match the admin's last semester-level intent.
+2. **Reconcile in the other direction**, if the admin actually wants those certs visible: flip the semester to `is_visible=TRUE` (the cascade in the new handler will then propagate `TRUE` to all certs in that semester).
+3. **Per-row decision**, if there's mixed intent within a single hidden semester.
+
+Skipping this check risks a privacy regression — certs the admin believed were hidden suddenly becoming public on deploy. It's a five-minute query; run it.
 
 ### 5.3 `import_jobs`
 
@@ -250,24 +276,28 @@ Tracks asynchronous Drive → GCS imports.
 
 ```
 import_jobs
-├── id             UUID, PK
-├── semester_id    VARCHAR(16), FK → semesters(id), ON DELETE CASCADE
-├── drive_folder_id VARCHAR(255)
-├── mode           ENUM('skip_existing', 'replace')
-├── status         ENUM('pending', 'running', 'completed', 'failed')
-├── total_files    INTEGER                   -- discovered in Drive
-├── imported_count INTEGER                   -- successfully uploaded to GCS
-├── skipped_count  INTEGER                   -- already existed (skip_existing mode)
-├── error_count    INTEGER
-├── error_details  JSONB                     -- [{dni, filename, error}, ...]
-├── started_at     TIMESTAMPTZ
-├── completed_at   TIMESTAMPTZ (nullable)
-└── INDEX(semester_id, started_at DESC)
+├── id                UUID, PK
+├── semester_id       VARCHAR(16), FK → semesters(id), ON DELETE CASCADE
+├── drive_folder_id   VARCHAR(255)
+├── mode              ENUM('skip_existing', 'replace')
+├── status            ENUM('pending', 'running', 'completed', 'failed')
+├── triggered_by      ENUM('admin', 'pipeline_webhook')   -- audit / diagnostics
+├── pipeline_batch_id UUID                                -- nullable; set when triggered by webhook
+├── total_files       INTEGER                   -- discovered in Drive
+├── imported_count    INTEGER                   -- successfully uploaded to GCS
+├── skipped_count     INTEGER                   -- already existed (skip_existing mode)
+├── error_count       INTEGER
+├── error_details     JSONB                     -- [{dni, filename, error}, ...]
+├── started_at        TIMESTAMPTZ
+├── completed_at      TIMESTAMPTZ (nullable)
+└── INDEX(semester_id, started_at DESC), INDEX(pipeline_batch_id)
 ```
 
 **Why its own table?** The import is a first-class operation with history, status, and failure modes that matter. Stuffing status into columns on `semesters` would force the semester row to carry import state that may be stale. An import is an event; the semester is an entity. Different lifecycles → different tables.
 
 **Why JSONB for `error_details`?** Errors are heterogeneous (Drive API failures, malformed filenames, GCS upload errors). A flat error table would be overkill. JSONB lets us store the variable shape cleanly and query it when debugging.
+
+**Why `triggered_by` and `pipeline_batch_id`?** When the import was kicked off by the pipeline webhook (the default flow — see §11), we want a clean audit trail back to the originating batch. The pipeline's `webhook_deliveries` table holds the outbound side; `import_jobs.pipeline_batch_id` is the inbound side. Together they give us bidirectional traceability for any batch.
 
 ### 5.4 What's Deliberately Absent
 
@@ -293,24 +323,31 @@ Three states, two automatic transitions.
 
 ### 6.2 Transition Rules
 
-Transitions are **lazy, admin-action-triggered**, not cron-driven. When the admin initiates an import for a new semester:
+Transitions are **lazy, action-triggered**, not cron-driven. Two trigger paths converge to the same lifecycle logic:
 
-1. **Create new semester**: status = `active`
+- **Default path — pipeline webhook:** When the pipeline finishes a batch, it POSTs to `/api/internal/batch-completed` (see §11). The webhook handler ensures the target semester exists (creating it if needed), then runs the lifecycle transitions below.
+- **Override path — admin UI:** When the admin manually creates a new semester through the admin panel, the same lifecycle logic runs.
+
+In both cases:
+
+1. **Ensure new semester exists**: status = `active`. If it already exists, leave it alone.
 2. **Find the most recent semester whose `end_date` is before the new semester's `start_date`** (the "previous semester"). If found and `status = 'active'`, transition it to `inactive`. Its GCS objects and DB records stay; public lookups return nothing.
 3. **Find the semester two positions back** (status = `inactive`, further still in the past). If found, transition it to `deleted`: hard-delete all its GCS objects under `public/{semester_id}/` and delete the `public_certificates` rows. The `semesters` row can remain with status `deleted` as a historical marker, or be deleted outright — recommend keeping the row for audit.
 
 ### 6.3 Why Lazy Transitions Over Cron
 
-The calendar triggers (01/01, 01/07) in the clarification are the admin's mental model, not necessarily the system's. What actually matters is: *there is a new semester, the old one should step back*. A cron job that fires on 01/01 assumes the new semester was imported exactly on schedule — but the consulate may import it a week late, or early. Tying state transitions to the admin's import action makes the system's state always consistent with what the admin intended, whenever they intended it.
+The calendar triggers (01/01, 01/07) are the consul's mental model, not necessarily the system's. What actually matters is: *there is a new semester, the old one should step back*. A cron job that fires on 01/01 assumes the new semester was imported exactly on schedule — but the consulate may run the batch a week late or early. Tying state transitions to the actual batch event (whether webhook-driven or admin-driven) makes the system's state always consistent with what actually happened, whenever it happened.
 
-Criticism of this choice: if a semester is imported but the previous one was never imported through this system (bootstrap case, or missed cycle), the transition logic has no "previous" to retire. Handling: idempotent — if no prior active semester is found, skip the demotion step without error. If no "two cycles back" semester is found, skip the deletion step without error.
+Criticism of this choice: if a semester is registered for the first time but the previous one was never imported through this system (bootstrap case, or missed cycle), the transition logic has no "previous" to retire. Handling: idempotent — if no prior active semester is found, skip the demotion step without error. If no "two cycles back" semester is found, skip the deletion step without error.
 
 ### 6.4 Manual Overrides
 
 Admin can always:
-- Force-set any semester's `status` and `is_visible`
+- Force-set any semester's `status` (the field is independent of `is_visible`)
+- Toggle any semester's `is_visible` — this is a **bulk action** that cascades the new value to every cert in the semester (see §8.2)
+- Toggle any individual cert's `is_visible` — surgical override, takes effect immediately, survives until the next semester-level cascade
 - Force-delete a semester (hard delete now, not waiting for age-out)
-- Re-activate an `inactive` semester (e.g., consulate decides to keep the prior semester visible for an extra month)
+- Re-activate an `inactive` semester (e.g., consulate decides to keep the prior semester visible for an extra month — note: this changes `status`, not `is_visible`; if the certs were cascaded to `is_visible=FALSE`, re-activating `status` alone won't make them publicly available again)
 
 ### 6.5 Import Job Lifecycle
 
@@ -404,6 +441,8 @@ DELETE /api/admin/semesters/:id                                   → 204
                                                                      GCS + DB)
 ```
 
+**Cascade behavior on PATCH `is_visible`.** When the request body changes the value of `semester.is_visible` (i.e., the new value differs from the current stored value), the handler issues a single bulk `UPDATE` against `public_certificates`, setting `is_visible` to the new value for every cert in that semester. The semester update and the cascade run in the same DB transaction — both commit or both roll back. A PATCH that includes `is_visible` with a value matching the current state is a no-op for the cascade (no cert rows are touched, no `updated_at` bumps fire). The cascade is bidirectional: flipping the semester ON cascades `TRUE`; flipping OFF cascades `FALSE`. Cert-level overrides applied between cascades are intentionally overwritten on the next cascade.
+
 ### 8.3 Import (admin)
 
 ```
@@ -447,7 +486,6 @@ GET    /api/public/certificates?dni=X
   2. Find all public_certificates where
      dni = X
      AND semester.status = 'active'
-     AND semester.is_visible = true
      AND certificate.is_visible = true
   3. For each match, generate signed URL (15-min expiry)
   4. Return:
@@ -462,9 +500,22 @@ GET    /api/public/certificates?dni=X
      ]
 ```
 
+Note that `semester.is_visible` is **not** part of this predicate — see §5.2 for the rationale and the cascade model that maintains data consistency.
+
 **Rate limiting:** Cloud Run's default concurrency and `max-instances=3` provide implicit throttling. Explicit rate limiting per IP is not in scope for v1 — the endpoint reveals no PII beyond the DNI the caller already knows. If abuse emerges, add a simple IP-based limiter later.
 
-### 8.6 Error Contracts
+### 8.6 Internal Webhook (pipeline-to-public_api)
+
+```
+POST   /api/internal/batch-completed
+  Headers: Authorization: Bearer <ANSES_INTERNAL_WEBHOOK_SECRET>
+  Body:    { batch_id, drive_folder_id, semester_id, completed_at, certificate_count }
+  Returns: 202 Accepted, { import_job_id }
+```
+
+Authenticated by a shared secret in Secret Manager — distinct from JWT-based admin auth. See §11 for the full contract and behavior.
+
+### 8.7 Error Contracts
 
 All errors return:
 ```json
@@ -633,6 +684,8 @@ Table:
 | 2026-S1 | I Semestre 2026 | 2026-01-01 → 2026-06-30 | active | ✓ | [Import] [Toggle] [Delete] |
 | 2025-S2 | II Semestre 2025 | 2025-07-01 → 2025-12-31 | inactive | ✓ | [Toggle] [Delete] |
 
+The **Visible** column is a binary checkbox bound to `semester.is_visible`. Toggling it triggers a backend cascade that writes the new value to every cert in that semester (see §8.2). Cert-level overrides applied via Tab 2 are intentionally overwritten on the next cascade — accepted behavior given the consulate's workflow rarely re-flips old semesters at the semester level.
+
 Above the table: **"+ Nuevo Semestre"** button → modal:
 - ID (e.g., `2026-S2`) — with format hint
 - Label (e.g., `II Semestre 2026`)
@@ -682,29 +735,109 @@ Tailwind 4 (already in `package.json`). No UI component library in v1 — handcr
 
 ---
 
-## 11. Security
+## 11. Pipeline Integration (Webhook)
+
+### 11.1 The Contract
+
+The `anses-backend` pipeline runs locally on three consul workstations (residential IPs, to bypass Imperva). When a batch completes — meaning all signed PDFs are in the consulate's Drive folder — the pipeline POSTs a notification to this system:
+
+```
+POST  /api/internal/batch-completed
+Headers:
+  Authorization: Bearer <ANSES_INTERNAL_WEBHOOK_SECRET>
+  Content-Type: application/json
+
+Body:
+{
+  "batch_id":          "uuid-from-pipeline-db",
+  "drive_folder_id":   "1AbCdEf...",
+  "semester_id":       "2026-S1",
+  "completed_at":      "2026-04-24T14:30:00Z",
+  "certificate_count": 75
+}
+
+Response 202 Accepted:
+{
+  "import_job_id":     "uuid-from-public-api"
+}
+```
+
+This is the default path that makes new certificates visible to citizens. The admin UI's manual import flow remains as an override — for re-imports, fixing botched imports, or bootstrap cases.
+
+### 11.2 Handler Behavior
+
+```
+1. Verify Authorization header against ANSES_INTERNAL_WEBHOOK_SECRET.
+   On mismatch: 401 with code='unauthorized'.
+
+2. Validate body shape (semester_id format, drive_folder_id non-empty, etc.).
+   On invalid: 400 with code='invalid_payload'.
+
+3. Look up semester by id.
+   If not found:
+     a. Derive label from semester_id (e.g., "2026-S1" → "I Semestre 2026")
+     b. Derive start_date / end_date from semester_id
+        ("2026-S1" → start=2026-01-01, end=2026-06-30;
+         "2026-S2" → start=2026-07-01, end=2026-12-31)
+     c. Create row: status='active', is_visible=true, drive_folder_id=<from body>
+
+4. Run SemesterService lifecycle transitions:
+   - Previous active semester (by date) → 'inactive'
+   - Two-cycles-back semester → hard-delete (GCS + DB)
+   (Idempotent if the system has no prior history.)
+
+5. Create import_jobs row:
+   - mode='skip_existing'
+   - triggered_by='pipeline_webhook'
+   - pipeline_batch_id=<from body>
+   - status='pending'
+
+6. Kick off the existing async import background task (DriveImporter.run_import).
+
+7. Respond 202 with import_job_id.
+```
+
+The handler is deliberately fast (no I/O blocking on the actual import). The pipeline gets a quick acknowledgment; the heavy work happens asynchronously.
+
+### 11.3 Idempotency
+
+The pipeline retries on transient failure (3 attempts, exponential backoff). The handler must be safe under retry:
+
+- **Same semester, second call:** step 3 sees the existing row, doesn't recreate. Step 4 lifecycle transitions are idempotent (previous semester might already be `inactive`; that's fine). Step 5 creates a fresh `import_jobs` row — this is correct behavior, since each retry is logically a new import attempt. Step 6 runs another import in `skip_existing` mode, which finds all the GCS objects already there and exits cleanly with `skipped_count = total_files`.
+
+- **Crash between step 5 and step 6:** the `import_jobs` row exists in `pending` status forever. The stuck-job sweeper (already specified for admin-initiated imports) handles this — any `pending` or `running` job older than the threshold is marked failed.
+
+### 11.4 What This Section Does Not Cover
+
+The pipeline-side concerns (when to send the webhook, retry policy, failure surfaces in the local admin UI, the `webhook_deliveries` table that holds the outbound audit log) are specified in `PRD_ANSES_System.md` §11. This section documents only the receiving end.
+
+---
+
+## 12. Security
 
 | Concern | Measure |
 |---|---|
 | Admin password | Hashed with bcrypt in Secret Manager. Never sent to frontend. Short-lived JWT (24h) issued on login. |
 | JWT | HS256 signed with secret from Secret Manager. Verified on every admin endpoint. |
+| Internal webhook secret | 32-byte random in Secret Manager (`anses_internal_webhook_secret`). Required as `Authorization: Bearer <secret>` on `/api/internal/batch-completed`. Verified by constant-time comparison; failures return 401 with no body to avoid timing oracles. Distinct from JWT — the webhook is a service-to-service call, not a user session. |
 | GCS bucket | Private. No public read access. Downloads exclusively via V4 signed URLs with 15-min expiry. |
 | Signed URL generation | Uses IAM `signBlob` (Cloud Run has no private key locally). Requires `roles/iam.serviceAccountTokenCreator` on the service account itself. |
 | Drive folder access | Granted explicitly to `anses-backend@...` service account as "Viewer". No OAuth consent flow, no user tokens. |
 | Drive API scope | Read-only (`https://www.googleapis.com/auth/drive.readonly`). The service account cannot modify the consulate's Drive. |
 | Public endpoint | No auth, no rate limiting in v1. Accepts only DNI; returns only certificates the caller is entitled to. No enumeration of other DNIs possible. |
-| CORS | Allowlist: `https://anses.cgtel-retiro.com` + localhost for dev. Configured via `FRONTEND_URL` env var. |
+| CORS | Allowlist: `https://anses.cgtel-retiro.com` + localhost for dev. Configured via `FRONTEND_URL` env var. The `/api/internal/*` endpoints are not in CORS scope (server-to-server only). |
 | HTTPS | Enforced by Cloud Run and Vercel automatically. |
 | SQL injection | All queries through SQLAlchemy parameterized statements. No raw SQL. |
-| Logging | DNIs and certificate IDs logged for debugging. No other PII. No passwords, no JWT contents, no signed URLs. |
+| Logging | DNIs and certificate IDs logged for debugging. No other PII. No passwords, no JWT contents, no signed URLs, no webhook secrets. |
 | Stale import jobs | Stuck-job sweeper on app startup marks any running jobs older than 60 minutes as failed. Threshold configurable via `stuck_job_threshold_minutes`. |
 
-### 11.1 Threat Model
+### 12.1 Threat Model
 
 **Who might attack?**
 - Script kiddies enumerating DNIs to download other people's certificates. Mitigated by: DNI space is 10⁸, most are unassigned; short-lived signed URLs (can't be shared permanently); no PII beyond the certificate itself.
 - Someone who gets the admin password. Mitigated by: bcrypt hash, short JWT expiry, no way to escalate from admin → GCP project admin.
 - Compromised service account. Mitigated by: least-privilege IAM (only `Storage Object Admin` on one bucket, `cloudsql.client`, Drive read-only on one folder). Still serious, but blast radius is bounded.
+- Webhook secret leak. An attacker with the secret can POST fake batch-completed notifications, triggering import jobs that pull from a Drive folder of their choosing. But: the import only succeeds if the service account has access to that folder, and the consulate's service account is only granted access to their own Drive. The blast radius is "spurious empty/failed import jobs" — visible to admin, not citizen-facing. Rotate the secret annually.
 
 **What's intentionally not defended?**
 - A citizen being social-engineered to reveal their own DNI. Out of scope — this happens before the system is involved.
@@ -712,21 +845,22 @@ Tailwind 4 (already in `package.json`). No UI component library in v1 — handcr
 
 ---
 
-## 12. Configuration & Environment
+## 13. Configuration & Environment
 
-### 12.1 Secret Manager Secrets
+### 13.1 Secret Manager Secrets
 
 ```
-anses_jwt_secret              -- HMAC key for JWT signing (REUSED from pipeline)
-anses_admin_password_hash     -- bcrypt hash of admin password (REUSED from pipeline)
-anses_public_db_url           -- Cloud SQL connection string for this service (NEW)
+anses_jwt_secret                  -- HMAC key for JWT signing (REUSED from pipeline)
+anses_admin_password_hash         -- bcrypt hash of admin password (REUSED from pipeline)
+anses_db_url               -- Cloud SQL connection string for this service
+anses_internal_webhook_secret     -- 32-byte random; verifies pipeline → public_api webhook (NEW; SHARED with pipeline)
 ```
 
-Reuses existing `anses_jwt_secret` and `anses_admin_password_hash` from pipeline repo (same admin, same token scheme).
+Reuses existing `anses_jwt_secret` and `anses_admin_password_hash` from pipeline repo (same admin, same token scheme). The new `anses_internal_webhook_secret` is also shared with the pipeline — both systems read the same secret to authenticate the webhook channel.
 
-**Naming convention.** Secrets specific to this system use the `anses_public_*` prefix to distinguish them from the pipeline repo's `anses_*` secrets and from an unrelated older project's ALL_CAPS secrets in the same Secret Manager. Shared secrets (the JWT signing key and the admin password hash) keep their existing pipeline-era names — same admin, same token scheme, no reason to duplicate.
+**Naming convention.** Secrets specific to this system use the `anses_public_*` prefix to distinguish them from the pipeline repo's `anses_*` secrets and from an unrelated older project's ALL_CAPS secrets in the same Secret Manager. Shared secrets keep their existing pipeline-era names — same admin, same token scheme, no reason to duplicate.
 
-### 12.2 Environment Variables (Cloud Run)
+### 13.2 Environment Variables (Cloud Run)
 
 ```
 ENVIRONMENT=production
@@ -736,6 +870,7 @@ GCS_BUCKET_NAME=anses-certificates
 GCP_PROJECT_ID=agentinian-consulate-in-israel
 JWT_SECRET=<from secret manager>
 ADMIN_PASSWORD_HASH=<from secret manager>
+INTERNAL_WEBHOOK_SECRET=<from secret manager>
 DRIVE_IMPORT_CONCURRENCY=10
 IMPORT_PROGRESS_FLUSH_EVERY_FILES=10
 IMPORT_PROGRESS_FLUSH_EVERY_SECONDS=5.0
@@ -744,16 +879,16 @@ PDF_MIN_BYTES=1024
 PDF_MAX_BYTES=10485760
 ```
 
-### 12.3 IAM Permissions Needed
+### 13.3 IAM Permissions Needed
 
 Service account `anses-backend@agentinian-consulate-in-israel.iam.gserviceaccount.com`:
 - `roles/storage.objectAdmin` on bucket `anses-certificates` ✓ (already granted)
 - `roles/cloudsql.client` on instance `anses-db` ✓ (already granted)
-- `roles/secretmanager.secretAccessor` on the three secrets above
+- `roles/secretmanager.secretAccessor` on the four secrets above
 - `roles/iam.serviceAccountTokenCreator` on itself (for signed URL generation)
 - Viewer access on the consulate's Drive folder (granted by user in Drive UI, not IAM)
 
-### 12.4 Cloud Run Deployment Command
+### 13.4 Cloud Run Deployment Command
 
 ```bash
 gcloud run deploy anses-api \
@@ -767,13 +902,13 @@ gcloud run deploy anses-api \
   --min-instances=0 \
   --timeout=600 \
   --add-cloudsql-instances=agentinian-consulate-in-israel:me-west1:anses-db \
-  --set-secrets="JWT_SECRET=anses_jwt_secret:latest,ADMIN_PASSWORD_HASH=anses_admin_password_hash:latest,DATABASE_URL=anses_db_url_api:latest" \
+  --set-secrets="JWT_SECRET=anses_jwt_secret:latest,ADMIN_PASSWORD_HASH=anses_admin_password_hash:latest,DATABASE_URL=anses_db_url:latest,INTERNAL_WEBHOOK_SECRET=anses_internal_webhook_secret:latest" \
   --set-env-vars="ENVIRONMENT=production,FRONTEND_URL=https://anses.cgtel-retiro.com,GCS_BUCKET_NAME=anses-certificates,GCP_PROJECT_ID=agentinian-consulate-in-israel"
 ```
 
 ---
 
-## 13. Infrastructure & Costs
+## 14. Infrastructure & Costs
 
 | Component | Monthly Cost |
 |---|---|
@@ -790,9 +925,9 @@ This system adds essentially nothing to the existing cost envelope.
 
 ---
 
-## 14. Build Roadmap
+## 15. Build Roadmap
 
-Eight phases. Each phase produces a testable unit.
+Nine phases. Each phase produces a testable unit.
 
 ### Phase 1: Repo Bootstrap
 - Initialize `anses-public-api` repo
@@ -813,7 +948,7 @@ Eight phases. Each phase produces a testable unit.
 
 ### Phase 3: Admin API + Public API + Importer ✅ COMPLETE
 
-All HTTP endpoints implemented and tested. 78 unit tests passing. App loads with 18 routes / 18 operations. Auth, CORS, error handling, and Drive importer all working with fakes. Real integration testing pending Phase 7.
+All HTTP endpoints implemented and tested. 78 unit tests passing. App loads with 18 routes / 18 operations. Auth, CORS, error handling, and Drive importer all working with fakes. Real integration testing pending Phase 8.
 
 - `routers/auth.py`, `routers/admin/semesters.py`, `routers/admin/certificates.py`, `routers/admin/imports.py`, `routers/public.py`
 - `services/drive_importer.py` — full Drive walk, download, GCS upload, batched progress flush, stuck-job sweeper
@@ -839,20 +974,33 @@ All HTTP endpoints implemented and tested. 78 unit tests passing. App loads with
 - Certificates tab: list, filter, upload modal, visibility toggle
 - **Testable:** Full semester lifecycle executed via UI. Manual certificate upload works.
 
-### Phase 7: Deployment
-- Deploy backend to Cloud Run (`anses-api`)
+### Phase 7: Pipeline Webhook Integration
+
+The webhook is the default trigger path for Drive → GCS imports (see §11). Manual admin imports remain as override.
+
+- Migration: add `triggered_by`, `pipeline_batch_id` columns to `import_jobs`; index on `pipeline_batch_id`
+- `routers/internal/webhook.py`: `POST /api/internal/batch-completed`
+- `services/webhook_auth.py`: constant-time Bearer token comparison against `INTERNAL_WEBHOOK_SECRET`
+- Handler logic: secret verification → semester upsert → lifecycle transitions → import_jobs creation → background task launch
+- Unit tests: secret verification (valid, invalid, missing), payload validation, semester auto-creation, idempotency under retry, behavior when previous semester is missing (no-op)
+- Add `INTERNAL_WEBHOOK_SECRET` to config loading; document in `.env.example`
+- **Testable:** Sending a valid POST creates the semester, retires the previous, kicks off an import. Invalid secret returns 401. Duplicate POSTs are safe.
+
+### Phase 8: Deployment
+- Deploy backend to Cloud Run (`anses-api`) with the new `INTERNAL_WEBHOOK_SECRET` secret bound
+- Provision the shared `anses_internal_webhook_secret` in Secret Manager (32-byte random)
+- Distribute the same secret to the pipeline machines (via Secret Manager + their NSSM env)
 - Deploy frontend to Vercel at `anses.cgtel-retiro.com`
 - Configure CORS
-- Populate Secret Manager (if not reusing pipeline secrets)
 - Share Drive folder with service account
-- **Testable:** End-to-end from `anses.cgtel-retiro.com/certificados` to signed GCS download.
+- **Testable:** End-to-end from `anses.cgtel-retiro.com/certificados` to signed GCS download. Webhook fires from a pipeline test batch and ingestion completes.
 
-### Phase 8: Real Import + Handoff
-- Import the 2026-S1 Drive folder for real
+### Phase 9: Real Import + Handoff
+- First real semester via the pipeline → webhook → import path (no manual admin trigger)
 - Verify sample downloads work
-- Walk consulate staff through admin UI
-- Document: admin user manual (Spanish), runbook for semester rollover
-- **Deliverable:** Live system, documented, with one real semester loaded.
+- Walk consulate staff through admin UI (override-only flows: re-import, visibility curation, manual single-cert upload)
+- Document: admin user manual (Spanish), runbook for semester rollover (mostly "do nothing — webhook handles it"), runbook for webhook failure recovery (manual retry from pipeline UI)
+- **Deliverable:** Live system, documented, with one real semester loaded via the auto-flow.
 
 ---
 
@@ -862,10 +1010,15 @@ All HTTP endpoints implemented and tested. 78 unit tests passing. App loads with
 2. **Manual certificate upload requires explicit `semester_id`** — Admin picks the target semester in the upload form. No implicit "current semester" fallback.
 3. **Same-DNI re-upload (manual)** — Errors by default (409 Conflict). A `replace=true` query parameter on `POST /api/admin/certificates/upload` enables intentional overwrite. Overwrite replaces both the GCS object and the DB row (preserving the row's `id` and `created_at`).
 4. **Bulk per-certificate visibility management** — The admin certificates tab supports multi-select with a bulk "Hide selected" / "Show selected" action, in addition to per-row toggles. See §10.3 Tab 2.
+5. **Default trigger is the pipeline webhook, not the admin UI** — Lifecycle transitions and imports happen automatically when the pipeline finishes a batch. The admin UI's import flow is for re-imports and exception cases (see §11).
+6. **Visibility model: cert-level wins, semester-level is a bulk cascade** — The public lookup predicate uses only `cert.is_visible` (alongside `semester.status='active'`). The semester-level checkbox is a bulk action that cascades the new value onto every cert in the semester, in the same DB transaction. Bidirectional. This was chosen over a tri-state cert column (with explicit `inherit / force_visible / force_hidden`) because the consulate's workflow does not require cert-level overrides to survive semester-level flips — old semesters get their visibility set once and are then left alone. The simpler binary schema is preserved at the cost of cascade-overwrites-overrides semantics. See §5.2.
 
 ## Future Considerations
 
-- **Cron-based lifecycle transitions** — The current design transitions semesters on admin import action. A future enhancement may add a scheduled job (Cloud Scheduler → Cloud Run endpoint) that independently retires the previous semester at midnight on 01/01 and 01/07. When added, both triggers (admin action and cron) should converge to the same state — the state machine remains the source of truth; the cron is just another input.
+- **Webhook delivery monitoring dashboard** — Currently the pipeline owns the outbound `webhook_deliveries` table and surfaces failures in its local admin. A future enhancement could expose recent inbound webhook activity in this system's admin UI for cross-system visibility.
+- **Cron fallback for missed webhooks** — In the unlikely case where all webhook retries fail and nobody manually re-fires, certificates exist in Drive but never reach GCS. A nightly Cloud Scheduler job could check for Drive folders that don't have a corresponding `import_jobs` row and surface them as a warning. Low priority — manual retry from the pipeline UI is the v1 answer.
+- **Override-preserving visibility model** — If the consulate's workflow ever evolves to require frequent re-flipping of old semesters (e.g., bulk-exposing a past semester for an audit period and then re-hiding it), the current cascade-overwrites-overrides model will become annoying — every re-flip wipes the surgical exposures. The fix is a tri-state cert column (`override BOOLEAN NULL` where `NULL` means "inherit from semester") plus a `COALESCE(cert.override, semester.is_visible)` predicate. This was deferred in v3 because it isn't worth the schema complexity for the current workflow. Re-evaluate if cert-level overrides start getting destroyed in production.
+- **Confirm dialog on semester-level cascade** — Currently the semester `is_visible` checkbox toggles immediately with no friction. Given the cascade now actively destroys cert-level overrides, a confirmation dialog showing affected cert count ("Esto afectará 75 certificados, ¿continuar?") would prevent accidental bulk wipes. Not blocking; add if the cascade ever bites in production.
 
 ---
 

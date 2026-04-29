@@ -12,6 +12,7 @@ single place where transitions can be reasoned about.
 """
 
 import logging
+import uuid
 from datetime import date
 from typing import Protocol
 
@@ -79,6 +80,8 @@ class SemesterService:
         start_date: date,
         end_date: date,
         drive_folder_id: str | None = None,
+        actor: str = "lifecycle",
+        request_id: str | None = None,
     ) -> Semester:
         """Create a new semester and advance the lifecycle state machine.
 
@@ -109,6 +112,8 @@ class SemesterService:
         if existing is not None:
             raise ValueError(f"Semester {id!r} already exists")
 
+        _request_id = request_id or str(uuid.uuid4())
+
         new_semester = Semester(
             id=id,
             label=label,
@@ -130,9 +135,20 @@ class SemesterService:
                 demoted.id,
                 id,
             )
+            # Cascade is_visible=False to all certs in the demoted semester,
+            # in the same transaction as the demotion itself.
+            from app.services.visibility import apply_semester_visibility_change
 
-        # Commit the creation + demotion atomically. SQLAlchemy auto-begins
-        # the transaction on first use; this single commit closes it.
+            await apply_semester_visibility_change(
+                self.session,
+                demoted,
+                False,
+                actor=actor,
+                request_id=_request_id,
+                source="lifecycle",
+            )
+
+        # Commit the creation + demotion + cascade atomically.
         try:
             await self.session.commit()
         except Exception:

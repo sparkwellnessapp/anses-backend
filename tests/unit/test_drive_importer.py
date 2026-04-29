@@ -97,11 +97,38 @@ class _FakeMediaDownloader:
 
 
 @pytest.fixture
-def patch_media_downloader(monkeypatch):
-    """Replace MediaIoBaseDownload with the fake."""
+def make_importer(monkeypatch, session_factory):
+    """Factory fixture: creates a DriveImporter with all Drive/http layers patched.
+
+    The new DriveImporter accepts credentials (not a built service). In tests we
+    pass the FakeDriveService as credentials and monkeypatch build() to echo it
+    back — so __init__'s discovery service and _download_pdf_sync's per-call
+    service both resolve to the same fake.
+    """
+    from unittest.mock import MagicMock
+
     from app.services import drive_importer
 
-    monkeypatch.setattr(drive_importer, "MediaIoBaseDownload", _FakeMediaDownloader)
+    def _make(drive: FakeDriveService, gcs: FakeGCS) -> DriveImporter:
+        # build() is called twice: once in __init__ (credentials=drive) and once
+        # per download (http=<authorized_http>). Both should return the fake service.
+        monkeypatch.setattr(drive_importer, "build", lambda *a, **kw: drive)
+        monkeypatch.setattr(drive_importer.httplib2, "Http", MagicMock)
+        # AuthorizedHttp wraps credentials+http; return the fake drive directly.
+        monkeypatch.setattr(
+            drive_importer.google_auth_httplib2,
+            "AuthorizedHttp",
+            lambda creds, http: drive,
+        )
+        monkeypatch.setattr(drive_importer, "MediaIoBaseDownload", _FakeMediaDownloader)
+        return DriveImporter(
+            credentials=drive,
+            gcs_upload=gcs.upload,
+            gcs_exists=gcs.exists,
+            session_factory=session_factory,
+        )
+
+    return _make
 
 
 class FakeGCS:
@@ -277,7 +304,7 @@ async def _seed_semester_and_job(
 class TestImportEndToEnd:
     @pytest.mark.asyncio
     async def test_imports_all_valid_pdfs(
-        self, session_factory, patch_media_downloader
+        self, session_factory, make_importer
     ) -> None:
         folders = {
             "root": [
@@ -291,12 +318,7 @@ class TestImportEndToEnd:
 
         sem, job = await _seed_semester_and_job(session_factory)
 
-        importer = DriveImporter(
-            drive_service=drive,
-            gcs_upload=gcs.upload,
-            gcs_exists=gcs.exists,
-            session_factory=session_factory,
-        )
+        importer = make_importer(drive, gcs)
         await importer.run(job.id)
 
         # Verify GCS state
@@ -327,7 +349,7 @@ class TestImportEndToEnd:
 
     @pytest.mark.asyncio
     async def test_invalid_filename_recorded_as_error(
-        self, session_factory, patch_media_downloader
+        self, session_factory, make_importer
     ) -> None:
         folders = {
             "root": [
@@ -341,12 +363,7 @@ class TestImportEndToEnd:
 
         sem, job = await _seed_semester_and_job(session_factory)
 
-        importer = DriveImporter(
-            drive_service=drive,
-            gcs_upload=gcs.upload,
-            gcs_exists=gcs.exists,
-            session_factory=session_factory,
-        )
+        importer = make_importer(drive, gcs)
         await importer.run(job.id)
 
         async with session_factory() as session:
@@ -362,7 +379,7 @@ class TestImportEndToEnd:
 
     @pytest.mark.asyncio
     async def test_invalid_pdf_bytes_recorded_as_error(
-        self, session_factory, patch_media_downloader
+        self, session_factory, make_importer
     ) -> None:
         folders = {
             "root": [
@@ -374,12 +391,7 @@ class TestImportEndToEnd:
         gcs = FakeGCS()
 
         sem, job = await _seed_semester_and_job(session_factory)
-        importer = DriveImporter(
-            drive_service=drive,
-            gcs_upload=gcs.upload,
-            gcs_exists=gcs.exists,
-            session_factory=session_factory,
-        )
+        importer = make_importer(drive, gcs)
         await importer.run(job.id)
 
         async with session_factory() as session:
@@ -390,7 +402,7 @@ class TestImportEndToEnd:
 
     @pytest.mark.asyncio
     async def test_skip_existing_skips_when_both_gcs_and_db_have_row(
-        self, session_factory, patch_media_downloader
+        self, session_factory, make_importer
     ) -> None:
         folders = {
             "root": [
@@ -416,12 +428,7 @@ class TestImportEndToEnd:
             session.add(cert)
             await session.commit()
 
-        importer = DriveImporter(
-            drive_service=drive,
-            gcs_upload=gcs.upload,
-            gcs_exists=gcs.exists,
-            session_factory=session_factory,
-        )
+        importer = make_importer(drive, gcs)
         await importer.run(job.id)
 
         async with session_factory() as session:

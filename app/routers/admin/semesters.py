@@ -1,8 +1,9 @@
 """Admin semester management routes."""
 
+import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,6 +17,7 @@ from app.schemas.semester import (
     SemesterUpdate,
 )
 from app.services.semester_service import SemesterService
+from app.services.visibility import apply_semester_visibility_change
 
 router = APIRouter(
     prefix="/api/admin/semesters",
@@ -87,6 +89,8 @@ async def get_semester(
 async def create_semester(
     body: SemesterCreate,
     session: Annotated[AsyncSession, Depends(get_session)],
+    request: Request,
+    actor: Annotated[str, Depends(require_admin)],
 ) -> SemesterResponse:
     """Create a new semester. Triggers lifecycle transitions on prior semesters.
 
@@ -101,6 +105,8 @@ async def create_semester(
             start_date=body.start_date,
             end_date=body.end_date,
             drive_folder_id=body.drive_folder_id,
+            actor=actor,
+            request_id=request.headers.get("x-request-id", str(uuid.uuid4())),
         )
     except ValueError as exc:
         # Service raises ValueError for both "already exists" and "bad
@@ -118,19 +124,42 @@ async def update_semester(
     semester_id: str,
     body: SemesterUpdate,
     session: Annotated[AsyncSession, Depends(get_session)],
+    request: Request,
+    actor: Annotated[str, Depends(require_admin)],
 ) -> SemesterResponse:
     """Mutate a semester's label / status / is_visible / drive_folder_id.
 
     Only fields explicitly set in the body are applied. We don't go
     through the SemesterService here because these mutations don't
     advance the lifecycle state machine — they're administrative edits.
+
+    When is_visible changes value, a cascade UPDATE sets the same value
+    on every public_certificate row in this semester, in the same DB
+    transaction. This makes cert-level visibility the sole public lookup
+    filter — the semester toggle is a convenient bulk operator, not a
+    hard gate. Per-cert overrides applied between cascades are deliberately
+    overwritten on the next cascade.
     """
     sem = await session.get(Semester, semester_id)
     if sem is None:
         raise NotFoundError(f"Semester {semester_id!r} not found")
 
     data = body.model_dump(exclude_unset=True)
+    request_id = request.headers.get("x-request-id", str(uuid.uuid4()))
+
+    if "is_visible" in data:
+        await apply_semester_visibility_change(
+            session,
+            sem,
+            data["is_visible"],
+            actor=actor,
+            request_id=request_id,
+            source="admin_patch",
+        )
+
     for field, value in data.items():
+        if field == "is_visible":
+            continue  # already applied by the helper above
         setattr(sem, field, value)
 
     await session.commit()

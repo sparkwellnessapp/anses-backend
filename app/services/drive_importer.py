@@ -25,7 +25,8 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import Any, Protocol
 
-from google.oauth2 import service_account
+import google_auth_httplib2
+import httplib2
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
 from sqlalchemy import select
@@ -53,25 +54,21 @@ _PDF_MAGIC = b"%PDF"
 # ---------------------------------------------------------------------
 
 
-def build_drive_service() -> Any:
-    """Construct an authenticated Drive v3 service.
+def get_drive_credentials() -> Any:
+    """Return ADC credentials scoped for Drive read-only.
 
-    Uses Application Default Credentials (which on Cloud Run resolves
-    to the runtime service account, locally resolves to the file pointed
-    at by GOOGLE_APPLICATION_CREDENTIALS or the gcloud-installed default
-    credentials).
+    Uses Application Default Credentials (Cloud Run runtime SA, or locally
+    the file at GOOGLE_APPLICATION_CREDENTIALS / gcloud default). The Drive
+    folder must be explicitly shared with the service account email — IAM
+    alone is not sufficient for Drive.
 
-    The Drive folder containing the certificates must be shared with the
-    service account's email address — explicit Drive sharing, not IAM.
+    Returns raw credentials rather than a built service so callers can
+    construct per-call Http instances for thread-safe concurrent downloads.
     """
-    # google.oauth2.service_account doesn't auto-find ADC; for ADC use
-    # google.auth.default. We use ADC to keep dev and prod symmetric.
     from google.auth import default as google_auth_default
 
     credentials, _ = google_auth_default(scopes=DRIVE_SCOPES)
-    # cache_discovery=False suppresses a noisy warning and a useless
-    # local file write that happens with the default discovery cache.
-    return build("drive", "v3", credentials=credentials, cache_discovery=False)
+    return credentials
 
 
 # ---------------------------------------------------------------------
@@ -146,13 +143,18 @@ async def discover_pdfs(drive_service: Any, root_folder_id: str) -> list[dict]:
 # ---------------------------------------------------------------------
 
 
-def _download_pdf_sync(drive_service: Any, file_id: str) -> bytes:
-    """Synchronous helper — download a Drive file's bytes into memory.
+def _download_pdf_sync(credentials: Any, file_id: str) -> bytes:
+    """Build a fresh Drive service and download one file's bytes.
 
-    Wrapped in asyncio.to_thread by callers. Drive's media download is
-    inherently chunked; MediaIoBaseDownload abstracts that.
+    httplib2.Http is NOT thread-safe — its internal SSL connection is shared
+    state. Building a fresh Http + AuthorizedHttp + Drive service per call
+    ensures each asyncio.to_thread worker has its own connection; no TLS
+    data corruption under concurrent downloads.
     """
-    request = drive_service.files().get_media(fileId=file_id, supportsAllDrives=True)
+    http = httplib2.Http()
+    authorized_http = google_auth_httplib2.AuthorizedHttp(credentials, http=http)
+    service = build("drive", "v3", http=authorized_http, cache_discovery=False)
+    request = service.files().get_media(fileId=file_id, supportsAllDrives=True)
     buf = io.BytesIO()
     downloader = MediaIoBaseDownload(buf, request)
     done = False
@@ -161,8 +163,8 @@ def _download_pdf_sync(drive_service: Any, file_id: str) -> bytes:
     return buf.getvalue()
 
 
-async def download_pdf(drive_service: Any, file_id: str) -> bytes:
-    return await asyncio.to_thread(_download_pdf_sync, drive_service, file_id)
+async def download_pdf(credentials: Any, file_id: str) -> bytes:
+    return await asyncio.to_thread(_download_pdf_sync, credentials, file_id)
 
 
 # ---------------------------------------------------------------------
@@ -224,12 +226,17 @@ class DriveImporter:
     def __init__(
         self,
         *,
-        drive_service: Any,
+        credentials: Any,
         gcs_upload: GCSUploader | None = None,
         gcs_exists: GCSExistsCheck | None = None,
         session_factory: async_sessionmaker[AsyncSession],
     ) -> None:
-        self.drive_service = drive_service
+        self._credentials = credentials
+        # One shared service for sequential folder-listing (BFS calls are never
+        # concurrent, so sharing one Http instance here is safe).
+        self._discovery_service = build(
+            "drive", "v3", credentials=credentials, cache_discovery=False
+        )
         if gcs_upload is None:
             from app.services.gcs_client import upload_bytes
 
@@ -279,7 +286,7 @@ class DriveImporter:
                 job.mode,
             )
 
-            pdfs = await discover_pdfs(self.drive_service, job.drive_folder_id)
+            pdfs = await discover_pdfs(self._discovery_service, job.drive_folder_id)
             await self._set_total_files(job_id, len(pdfs))
             log.info("Job %s discovered %d PDFs", job_id, len(pdfs))
 
@@ -376,7 +383,7 @@ class DriveImporter:
                     # to know the file size; cheaper to re-download
                     # than fetch GCS metadata.
 
-            data = await download_pdf(self.drive_service, file_id)
+            data = await download_pdf(self._credentials, file_id)
 
             try:
                 validate_pdf_bytes(data)

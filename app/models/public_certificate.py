@@ -18,6 +18,7 @@ from app.models.base import Base
 CertificateSource = Enum(
     "import",
     "manual",
+    "signed",
     name="certificate_source",
 )
 
@@ -66,10 +67,10 @@ class PublicCertificate(Base):
     # manual upload by an admin. Useful for debugging and admin UI filters.
     source: Mapped[str] = mapped_column(CertificateSource, nullable=False)
 
-    # Per-certificate visibility override. Effective public visibility is:
+    # Per-certificate visibility. Effective public visibility is:
     #   semester.status = 'active'
-    #   AND semester.is_visible = TRUE
     #   AND public_certificate.is_visible = TRUE
+    # semester.is_visible is a cascade trigger, not a lookup filter.
     is_visible: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,
@@ -82,6 +83,15 @@ class PublicCertificate(Base):
 
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.now(),
+        nullable=False,
+    )
+
+    # Bumped by the DB trigger trg_public_certificates_updated_at on every
+    # UPDATE. The ORM onupdate handles single-row PATCH calls; the trigger
+    # covers bulk __table__.update() calls that bypass the ORM layer.
+    updated_at: Mapped[datetime] = mapped_column(
+        server_default=func.now(),
+        onupdate=func.now(),
         nullable=False,
     )
 

@@ -31,6 +31,10 @@ class TestNormalizeDNI:
             ("6897304", "06897304"),
             ("6.897.304", "06897304"),
             ("1234567", "01234567"),
+            # 6-digit inputs get zero-padded
+            ("123456", "00123456"),
+            # 5-digit inputs get zero-padded
+            ("12345", "00012345"),
             # Mixed separators
             ("06.897-304", "06897304"),
             # Large DNIs still 8 digits
@@ -50,8 +54,7 @@ class TestNormalizeDNI:
             "   ",  # whitespace only
             "abc",  # no digits
             "...",  # only separators
-            "123",  # too short (3 digits)
-            "123456",  # too short (6 digits)
+            "1234",  # too short (4 digits)
             "123456789",  # too long (9 digits)
             "12345678901234",  # way too long
         ],
@@ -66,7 +69,7 @@ class TestNormalizeDNI:
 
     def test_result_is_always_8_chars(self) -> None:
         """Invariant: on success, result length is always exactly 8."""
-        valid_inputs = ["6897304", "06897304", "06.897.304", "12345678"]
+        valid_inputs = ["12345", "123456", "6897304", "06897304", "06.897.304", "12345678"]
         for raw in valid_inputs:
             assert len(normalize_dni(raw)) == 8
 

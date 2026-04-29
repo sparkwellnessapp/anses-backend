@@ -44,15 +44,15 @@ def normalize_dni(raw: str | None) -> str:
 
     Raises:
         InvalidDNIError: If the input is None, empty, or does not
-            contain exactly 7 or 8 digits after stripping non-digits.
+            contain 5–8 digits after stripping non-digits.
 
     Examples:
         >>> normalize_dni("06.897.304")
         '06897304'
         >>> normalize_dni("6897304")
         '06897304'
-        >>> normalize_dni(" 06 897 304 ")
-        '06897304'
+        >>> normalize_dni("12345")
+        '00012345'
         >>> normalize_dni("12345678")
         '12345678'
     """
@@ -66,15 +66,11 @@ def normalize_dni(raw: str | None) -> str:
     if not digits:
         raise InvalidDNIError(f"DNI contains no digits: {raw!r}")
 
-    # 7-digit DNIs are legitimate (older assignments). Zero-pad to 8.
-    if len(digits) == 7:
-        return "0" + digits
-
-    if len(digits) == 8:
-        return digits
+    if 5 <= len(digits) <= 8:
+        return digits.zfill(8)
 
     raise InvalidDNIError(
-        f"DNI must have 7 or 8 digits after normalization, got {len(digits)}: {raw!r}"
+        f"DNI input must contain 5–8 digits, got {len(digits)}: {raw!r}"
     )
 
 

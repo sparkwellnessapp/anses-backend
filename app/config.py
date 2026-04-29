@@ -57,6 +57,16 @@ class Settings(BaseSettings):
     pdf_min_bytes: int = 1024            # 1 KB
     pdf_max_bytes: int = 10 * 1024 * 1024  # 10 MB
 
+    # Sign-job service tuning.
+    sign_job_concurrency: int = 5
+
+    # GCS path for the singleton consulate seal PNG.
+    # Replace the object at this path via PUT /api/admin/seal.
+    seal_gcs_path: str = "assets/seal.png"
+
+    # Maximum upload size for signature and seal PNG assets (5 MB).
+    signature_max_bytes: int = 5 * 1024 * 1024
+
     @property
     def is_production(self) -> bool:
         return self.environment == "production"

@@ -136,6 +136,25 @@ def delete_prefix(prefix: str) -> int:
     return deleted
 
 
+def delete_object(gcs_path: str) -> None:
+    """Delete a single GCS object. Silently succeeds if the object is absent."""
+    bucket = get_bucket()
+    blob = bucket.blob(gcs_path)
+    blob.delete(if_generation_match=None)
+
+
+def get_blob_updated_at(gcs_path: str) -> datetime.datetime:
+    """Return the GCS object's last-modified timestamp.
+
+    Calls blob.reload() to fetch server-side metadata. Raises
+    google.cloud.exceptions.NotFound if the object doesn't exist.
+    """
+    bucket = get_bucket()
+    blob = bucket.blob(gcs_path)
+    blob.reload()
+    return blob.updated  # timezone-aware UTC datetime
+
+
 def generate_signed_url(gcs_path: str, expiry_minutes: int | None = None) -> str:
     """Generate a V4 signed URL for the given object.
 

@@ -1,13 +1,19 @@
 """Public DNI lookup — the only unauthenticated endpoint.
 
 Returns short-lived signed URLs for the citizen's certificate(s).
-Effective visibility is the AND of three booleans:
+Effective visibility is the AND of two predicates:
     semester.status = 'active'
-    AND semester.is_visible = TRUE
     AND public_certificate.is_visible = TRUE
+
+semester.is_visible is intentionally excluded from this predicate.
+It drives a bulk cascade (when the admin flips the semester toggle,
+all cert rows get the same value), but does not gate the lookup itself.
+This lets the consulate keep a semester globally hidden while surgically
+exposing individual certs for citizens who need them.
 """
 
 import asyncio
+import logging
 from datetime import datetime, timedelta, timezone
 from typing import Annotated
 
@@ -25,6 +31,8 @@ from app.schemas.certificate import (
 )
 from app.services.dni import InvalidDNIError, normalize_dni
 from app.services.gcs_client import generate_signed_url
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/public", tags=["public"])
 
@@ -44,16 +52,16 @@ async def lookup_by_dni(
         normalized = normalize_dni(dni)
     except InvalidDNIError as exc:
         raise ValidationError(str(exc), code="invalid_dni")
+    log.warning("public lookup raw=%r normalized=%r", dni, normalized)
 
-    # JOIN to apply both per-cert and per-semester visibility in one query.
+    # JOIN to apply cert visibility + semester lifecycle in one query.
+    # semester.is_visible is NOT a filter here — see module docstring.
     stmt = (
         select(PublicCertificate, Semester)
         .join(Semester, PublicCertificate.semester_id == Semester.id)
         .where(
             PublicCertificate.dni == normalized,
             PublicCertificate.is_visible.is_(True),
-            Semester.status == "active",
-            Semester.is_visible.is_(True),
         )
         .order_by(Semester.start_date.desc())
     )

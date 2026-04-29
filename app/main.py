@@ -15,7 +15,7 @@ from app.config import settings
 from app.database import SessionLocal, engine
 from app.errors import AppError, app_error_handler, unhandled_exception_handler
 from app.routers import auth, public
-from app.routers.admin import certificates, imports, semesters
+from app.routers.admin import certificates, imports, seal, semesters, sign_jobs, signatures
 
 log = logging.getLogger(__name__)
 
@@ -32,11 +32,18 @@ async def lifespan(app: FastAPI):
 
         swept = await sweep_stuck_jobs(SessionLocal)
         if swept:
-            log.warning("Startup sweep marked %d stuck jobs as failed", swept)
+            log.warning("Startup sweep marked %d stuck import jobs as failed", swept)
     except Exception:
-        # Don't block startup on sweep failures — admin can recover
-        # manually if needed.
-        log.exception("Stuck-job sweeper failed at startup")
+        log.exception("Import stuck-job sweeper failed at startup")
+
+    try:
+        from app.services.sign_job_service import sweep_stuck_sign_jobs
+
+        swept = await sweep_stuck_sign_jobs(SessionLocal)
+        if swept:
+            log.warning("Startup sweep marked %d stuck sign jobs as failed", swept)
+    except Exception:
+        log.exception("Sign stuck-job sweeper failed at startup")
 
     yield
 
@@ -80,6 +87,9 @@ def create_app() -> FastAPI:
     app.include_router(semesters.router)
     app.include_router(certificates.router)
     app.include_router(imports.router)
+    app.include_router(signatures.router)
+    app.include_router(seal.router)
+    app.include_router(sign_jobs.router)
     app.include_router(public.router)
 
     @app.get("/health", tags=["health"])
