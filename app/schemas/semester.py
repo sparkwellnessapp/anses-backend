@@ -78,3 +78,15 @@ class SemesterResponse(BaseModel):
     certificate_count: int
     created_at: datetime
     updated_at: datetime
+
+
+class SemesterDeleteResponse(BaseModel):
+    """Response body for DELETE /api/admin/semesters/{id}.
+
+    promoted_semester_id: the id of the semester that was automatically
+    promoted to active, or None if no promotion occurred (deleted semester
+    was inactive, no previous semester existed, or the semester was already
+    deleted).
+    """
+
+    promoted_semester_id: str | None

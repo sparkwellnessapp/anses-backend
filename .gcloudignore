@@ -1,0 +1,28 @@
+# Controls what `gcloud run deploy --source .` uploads to Cloud Build.
+# NOTE: the presence of this file means .gitignore is NOT consulted, so
+# everything that should stay out of the image has to be listed here.
+
+.git/
+.gitignore
+
+.env
+.venv/
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+*.tar.gz
+
+# Consul signature and seal images, and sample output. These are sensitive
+# and are fetched from Secret Manager / GCS at runtime — they must never be
+# baked into the container image.
+*.pdf
+*.PDF
+
+# Local test scaffolding.
+tests/
+test_*.py

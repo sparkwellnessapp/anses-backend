@@ -9,3 +9,15 @@ dist/
 build/
 .pytest_cache/
 *.tar.gz
+
+# Consul signature images, the seal, and sample signed output. Sensitive
+# material — these are fetched from Secret Manager / GCS at runtime and
+# must never be committed.
+*.pdf
+*.PDF
+
+# Local scratch scripts that hold plaintext credentials (the Supabase DB
+# password and the admin panel password). Kept out of the repo entirely;
+# if these become shared tooling, read the values from env first.
+test_asyncpg.py
+tests/*.ps1

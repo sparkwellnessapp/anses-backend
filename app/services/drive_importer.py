@@ -29,7 +29,7 @@ import google_auth_httplib2
 import httplib2
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import settings
@@ -592,40 +592,58 @@ class DriveImporter:
 
 
 async def sweep_stuck_jobs(session_factory: async_sessionmaker[AsyncSession]) -> int:
-    """Find and fail any 'running' import_jobs older than the threshold.
+    """Find and fail stale 'running' and orphaned 'pending' import_jobs.
 
     Called on app startup. Closes the orphan-job loophole when an
     instance dies mid-import: the next instance to boot will mark stale
     jobs as failed, the admin sees the failure in the UI, can retry
     with skip_existing (which resumes cleanly).
 
+    'pending' is swept on a much shorter clock — see the note on
+    `stuck_pending_job_threshold_minutes` in app/config.py.
+
     Returns the number of jobs swept.
     """
     from datetime import timedelta
 
-    threshold = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(
-        minutes=settings.stuck_job_threshold_minutes
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    running_cutoff = now - timedelta(minutes=settings.stuck_job_threshold_minutes)
+    pending_cutoff = now - timedelta(
+        minutes=settings.stuck_pending_job_threshold_minutes
     )
     swept = 0
     async with session_factory() as session:
         stmt = select(ImportJob).where(
-            ImportJob.status == "running",
-            ImportJob.started_at < threshold,
+            or_(
+                and_(
+                    ImportJob.status == "running",
+                    ImportJob.started_at < running_cutoff,
+                ),
+                and_(
+                    ImportJob.status == "pending",
+                    ImportJob.started_at < pending_cutoff,
+                ),
+            )
         )
         result = await session.execute(stmt)
         for job in result.scalars().all():
-            job.status = "failed"
-            job.completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            minutes = (
+                settings.stuck_job_threshold_minutes
+                if job.status == "running"
+                else settings.stuck_pending_job_threshold_minutes
+            )
             existing_errors = list(job.error_details or [])
             existing_errors.append(
                 {
                     "error": (
                         f"Job marked failed by stuck-job sweeper "
-                        f"(running > {settings.stuck_job_threshold_minutes} min)"
+                        f"({job.status} > {minutes} min)"
                     )
                 }
             )
             job.error_details = existing_errors
+            job.status = "failed"
+            job.completed_at = now
             swept += 1
         if swept > 0:
             await session.commit()

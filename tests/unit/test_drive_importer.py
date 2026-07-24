@@ -510,3 +510,73 @@ class TestStuckJobSweeper:
     async def test_empty_when_no_running_jobs(self, session_factory) -> None:
         swept = await sweep_stuck_jobs(session_factory)
         assert swept == 0
+
+    @pytest.mark.asyncio
+    async def test_sweeps_orphaned_pending_job(self, session_factory) -> None:
+        """A job whose task died before flipping it to 'running'.
+
+        This is the state that used to wedge a semester permanently: the
+        submit endpoint rejects new jobs while one is pending, and the
+        sweeper only ever looked at 'running'.
+        """
+        from datetime import datetime, timedelta, timezone
+
+        async with session_factory() as session:
+            sem = Semester(
+                id="2026-S1",
+                label="X",
+                start_date=__import__("datetime").date(2026, 1, 1),
+                end_date=__import__("datetime").date(2026, 6, 30),
+                status="active",
+            )
+            session.add(sem)
+            await session.commit()
+
+            orphan = ImportJob(
+                semester_id="2026-S1",
+                drive_folder_id="root",
+                status="pending",
+                started_at=datetime.now(timezone.utc) - timedelta(minutes=30),
+            )
+            session.add(orphan)
+            await session.commit()
+            orphan_id = orphan.id
+
+        swept = await sweep_stuck_jobs(session_factory)
+        assert swept == 1
+
+        async with session_factory() as session:
+            job = await session.get(ImportJob, orphan_id)
+            assert job.status == "failed"
+            assert job.completed_at is not None
+            assert "pending" in job.error_details[-1]["error"]
+
+    @pytest.mark.asyncio
+    async def test_does_not_sweep_freshly_pending_job(self, session_factory) -> None:
+        """A job submitted seconds ago is still on its way to 'running'."""
+        async with session_factory() as session:
+            sem = Semester(
+                id="2026-S1",
+                label="X",
+                start_date=__import__("datetime").date(2026, 1, 1),
+                end_date=__import__("datetime").date(2026, 6, 30),
+                status="active",
+            )
+            session.add(sem)
+            await session.commit()
+
+            fresh = ImportJob(
+                semester_id="2026-S1",
+                drive_folder_id="root",
+                status="pending",
+            )
+            session.add(fresh)
+            await session.commit()
+            fresh_id = fresh.id
+
+        swept = await sweep_stuck_jobs(session_factory)
+        assert swept == 0
+
+        async with session_factory() as session:
+            job = await session.get(ImportJob, fresh_id)
+            assert job.status == "pending"

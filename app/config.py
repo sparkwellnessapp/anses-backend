@@ -1,3 +1,4 @@
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -13,10 +14,19 @@ class Settings(BaseSettings):
     environment: str = "development"
     frontend_url: str = "http://localhost:3000"
 
-    # Database — asyncpg DSN. Local dev uses the Cloud SQL Auth Proxy on
-    # localhost:5432; production uses the Unix socket form via Cloud Run's
-    # --add-cloudsql-instances flag.
+    # Database — asyncpg DSN. Production points at Supabase's *session*
+    # pooler (port 5432); see app/database.py for why not the transaction
+    # pooler on 6543.
     database_url: str
+
+    @field_validator("database_url", "jwt_secret", "admin_password_hash", mode="before")
+    @classmethod
+    def _strip_secret(cls, v: object) -> object:
+        # Secret Manager stores payloads byte-for-byte, so a secret written
+        # with a trailing newline yields one here. In a DSN that newline
+        # lands inside the database name and surfaces as a baffling
+        # InvalidCatalogNameError at request time rather than at startup.
+        return v.strip() if isinstance(v, str) else v
 
     # GCS — bucket is shared with the pipeline repo via path-prefix
     # separation. This repo writes exclusively under `public/`.
@@ -48,9 +58,17 @@ class Settings(BaseSettings):
     import_progress_flush_every_files: int = 10
     import_progress_flush_every_seconds: float = 5.0
 
-    # Stuck-job sweeper threshold. On app startup, any import_jobs
-    # with status='running' older than this are marked 'failed'.
+    # Stuck-job sweeper thresholds, applied on app startup.
+    #
+    # 'running' gets a generous window because a large import legitimately
+    # takes a while, and during a Cloud Run revision switch the outgoing
+    # instance may still be working while the new one boots.
     stuck_job_threshold_minutes: int = 60
+    # 'pending' only ever lasts the few milliseconds between the INSERT and
+    # the background task flipping it to 'running'. Anything older than this
+    # is an orphan — and orphans block their semester, since the submit
+    # endpoints reject a new job while one is 'pending' or 'running'.
+    stuck_pending_job_threshold_minutes: int = 5
 
     # PDF size sanity bounds (in bytes). Drive returns suspicious files
     # silently sometimes; these reject obvious garbage early.
@@ -66,6 +84,13 @@ class Settings(BaseSettings):
 
     # Maximum upload size for signature and seal PNG assets (5 MB).
     signature_max_bytes: int = 5 * 1024 * 1024
+
+    # Task 5: password reset via Gmail API + Secret Manager dynamic reading.
+    admin_password_hash_secret_name: str = "anses_admin_password_hash"
+    gmail_sa_key_secret_name: str = "gmail_sa_key"
+    gmail_sender_email: str = "cgtel@mrecic.gov.ar"
+    password_reset_token_ttl_seconds: int = 3600
+    password_min_length: int = 12
 
     @property
     def is_production(self) -> bool:

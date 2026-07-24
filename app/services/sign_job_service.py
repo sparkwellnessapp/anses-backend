@@ -1,10 +1,15 @@
-"""Sign job orchestrator.
+"""Sign job orchestrator — Path C (ANSES sign and publish).
 
 Manages the full lifecycle of a sign-and-upload job:
-  preview  → sync check: validates Drive folder, detects collisions, returns
-             a preview card for the admin to review (no DB writes)
+  preview  → sync check: validates Drive folder, returns a preview card
+             for the admin to review (no DB writes)
   submit   → creates a sign_jobs row, fires the background runner
-  run      → background coroutine: sign + GCS + DB + Drive, per cert
+  run      → background coroutine: sign → GCS → Drive → DB, per cert
+
+Step ordering invariant: GCS upload → Drive upload → DB insert.
+A row in public_certificates implies all three destinations succeeded.
+On Drive failure the GCS upload is orphaned (the cert appears in
+error_details and can be re-run), but no DB row is ever written.
 
 Architecture mirrors DriveImporter:
   - Sequential per-file processing (rotation index is ordering-sensitive)
@@ -22,13 +27,13 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import settings
 from app.models import PublicCertificate, SignJob, Signature
 from app.schemas.sign_job import RotationEntry, SignJobPreviewResponse
-from app.services import drive_uploader, gcs_client, pdf_signer
+from app.services import background, drive_uploader, gcs_client, pdf_signer
 from app.services.dni import InvalidDNIError, normalize_dni_from_filename
 
 log = logging.getLogger(__name__)
@@ -54,49 +59,25 @@ class SignJobService:
         pdf_files: list[tuple[str, bytes]],
         signature_ids: list[str],
         drive_folder_id: str,
-        mode: str,
     ) -> SignJobPreviewResponse:
         """Compute a preview summary without any side effects."""
-        # Parse valid DNIs from filenames.
-        dni_to_filename: dict[str, str] = {}
+        # Count valid DNIs from filenames.
+        file_count = 0
         for filename, _ in pdf_files:
             try:
-                dni = normalize_dni_from_filename(filename)
-                dni_to_filename[dni] = filename
+                normalize_dni_from_filename(filename)
+                file_count += 1
             except InvalidDNIError:
-                pass  # excluded from file_count
-
-        file_count = len(dni_to_filename)
+                pass
 
         # Validate Drive folder.
         folder_valid, folder_writable, folder_name = await asyncio.to_thread(
             drive_uploader.validate_folder, self._credentials, drive_folder_id
         )
 
-        # Detect collisions: DNIs that already have any cert for this semester.
-        collision_filenames: list[str] = []
-        if dni_to_filename:
-            async with self._session_factory() as session:
-                stmt = select(PublicCertificate.dni).where(
-                    PublicCertificate.semester_id == semester_id,
-                    PublicCertificate.dni.in_(list(dni_to_filename.keys())),
-                )
-                result = await session.execute(stmt)
-                colliding_dnies = {row[0] for row in result.all()}
-
-            for dni, filename in dni_to_filename.items():
-                if dni in colliding_dnies:
-                    collision_filenames.append(filename)
-
-        collision_count = len(collision_filenames)
-        collisions = sorted(collision_filenames)[:50]
-
         # Compute expected rotation breakdown.
-        to_sign = max(
-            file_count - (collision_count if mode == "skip_existing" else 0), 0
-        )
         rotation_breakdown = await self._rotation_breakdown(
-            signature_ids=signature_ids, cert_count=to_sign
+            signature_ids=signature_ids, cert_count=file_count
         )
 
         return SignJobPreviewResponse(
@@ -105,9 +86,6 @@ class SignJobService:
             drive_folder_name=folder_name,
             drive_folder_valid=folder_valid,
             drive_folder_writable=folder_writable,
-            collision_count=collision_count,
-            collisions=collisions,
-            mode_action_summary=_mode_summary(mode, collision_count),
         )
 
     async def _rotation_breakdown(
@@ -145,7 +123,6 @@ class SignJobService:
         pdf_files: list[tuple[str, bytes]],
         signature_ids: list[str],
         drive_folder_id: str,
-        mode: str,
     ) -> SignJob:
         """Create a sign_jobs row and fire the background runner."""
         # Rotation order is fixed at submission time and stored in the DB.
@@ -156,7 +133,6 @@ class SignJobService:
                 semester_id=semester_id,
                 drive_folder_id=drive_folder_id,
                 signature_ids=rotation,
-                mode=mode,
                 status="pending",
                 total_files=len(pdf_files),
             )
@@ -165,7 +141,9 @@ class SignJobService:
             await session.refresh(job)
             job_id = job.id
 
-        asyncio.create_task(self._run_background(job_id, pdf_files))
+        background.spawn(
+            self._run_background(job_id, pdf_files), name=f"sign-{job_id}"
+        )
         return job
 
     # ------------------------------------------------------------------
@@ -182,11 +160,10 @@ class SignJobService:
                 return
 
             log.info(
-                "Starting sign job %s (semester=%s folder=%s mode=%s files=%d)",
+                "Starting sign job %s (semester=%s folder=%s files=%d)",
                 job_id,
                 job.semester_id,
                 job.drive_folder_id,
-                job.mode,
                 len(pdf_files),
             )
 
@@ -195,40 +172,20 @@ class SignJobService:
             )
             sig_pngs = await self._load_signature_pngs(job.signature_ids)
 
-            # Discover sub-folders and build DNI-range routing map.
-            subfolders = await asyncio.to_thread(
-                drive_uploader.list_subfolders,
-                self._credentials,
-                job.drive_folder_id,
+            # Snapshot existing PDFs in the destination folder for collision detection.
+            folder_snapshot = await asyncio.to_thread(
+                drive_uploader.list_files_in_folder, self._credentials, job.drive_folder_id
             )
-            range_map = drive_uploader.build_subfolder_range_map(subfolders)
-            log.info(
-                "Sign job %s: found %d sub-folder range(s) in parent folder",
-                job_id,
-                len(range_map),
-            )
+            folder_index: dict[str, str] = {f["name"]: f["id"] for f in folder_snapshot}
 
-            # Snapshot existing PDFs per target folder for collision detection.
-            # Keys: folder_id → {filename: drive_file_id}.
-            # Always include the parent as the fallback destination.
-            target_folder_ids = {job.drive_folder_id} | {fid for _, _, fid in range_map}
-            per_folder_index: dict[str, dict[str, str]] = {}
-            for fid in target_folder_ids:
-                snapshot = await asyncio.to_thread(
-                    drive_uploader.list_files_in_folder, self._credentials, fid
-                )
-                per_folder_index[fid] = {f["name"]: f["id"] for f in snapshot}
-
-            signed = skipped = errored = 0
+            signed = errored = 0
+            skipped = 0  # always-append mode: skipped is always 0
             errors: list[dict] = []
             sig_idx = 0
             last_flush_t = time.monotonic()
             unflushed = 0
 
             for filename, pdf_bytes in pdf_files:
-                outcome = "error"  # will be overwritten on success/skip
-                error_entry: dict | None = None
-
                 try:
                     try:
                         dni = normalize_dni_from_filename(filename)
@@ -244,21 +201,8 @@ class SignJobService:
                         )
                         continue
 
-                    existing = await self._get_cert(job.semester_id, dni)
-
-                    if existing is not None and job.mode == "skip_existing":
-                        skipped += 1
-                        unflushed += 1
-                        last_flush_t, unflushed = await _maybe_flush(
-                            self, job_id, signed, skipped, errored, errors,
-                            last_flush_t, unflushed,
-                        )
-                        continue
-
-                    # Assign next signature (advances even on subsequent error).
+                    # Assign next signature from rotation (do not advance index yet).
                     sig_uuid = job.signature_ids[sig_idx % len(job.signature_ids)]
-                    sig_idx += 1
-
                     sig_png = sig_pngs.get(sig_uuid)
                     if sig_png is None:
                         errors.append(
@@ -279,6 +223,7 @@ class SignJobService:
                             pdf_bytes,
                             signature_png=sig_png,
                             seal_png=seal_png,
+                            document_type="anses",
                         )
                     except Exception as exc:
                         errors.append(
@@ -292,47 +237,29 @@ class SignJobService:
                         )
                         continue
 
-                    gcs_path = f"public/{job.semester_id}/{dni}.pdf"
+                    # Rotation index advances only after a successful sign.
+                    sig_idx += 1
+
+                    # Always-append: ANSES certs use {dni}-anses.pdf with collision suffix.
+                    drive_filename = f"{dni}-anses.pdf"
+                    upload_name = drive_uploader._next_append_name(
+                        set(folder_index.keys()), drive_filename
+                    )
+
+                    # 1. GCS upload.
+                    gcs_path = f"public/{job.semester_id}/{upload_name}"
                     await asyncio.to_thread(
                         gcs_client.upload_bytes, gcs_path, signed_pdf, "application/pdf"
                     )
-                    await self._upsert_cert(
-                        semester_id=job.semester_id,
-                        dni=dni,
-                        gcs_path=gcs_path,
-                        file_size=len(signed_pdf),
-                        existing=existing,
-                    )
 
-                    # Route to the correct sub-folder by DNI range; fall back
-                    # to the parent folder if the DNI is outside all ranges.
-                    target_folder_id = drive_uploader.route_to_subfolder(
-                        range_map, dni, job.drive_folder_id
-                    )
-                    folder_index = per_folder_index.setdefault(target_folder_id, {})
-
-                    # Drive upload — preserve the original filename (e.g. "07.915.255.pdf").
-                    drive_filename = filename if filename.lower().endswith(".pdf") else f"{filename}.pdf"
-                    if job.mode == "append":
-                        upload_name = drive_uploader._next_append_name(
-                            set(folder_index.keys()), drive_filename
-                        )
-                        existing_drive_id = None
-                    elif job.mode == "override":
-                        upload_name = drive_filename
-                        existing_drive_id = folder_index.get(drive_filename)
-                    else:
-                        upload_name = drive_filename
-                        existing_drive_id = None
-
+                    # 2. Drive upload — must succeed before the DB row is written.
                     try:
                         new_drive_id = await asyncio.to_thread(
                             drive_uploader.upload_pdf,
                             self._credentials,
-                            folder_id=target_folder_id,
+                            folder_id=job.drive_folder_id,
                             filename=upload_name,
                             pdf_bytes=signed_pdf,
-                            existing_file_id=existing_drive_id,
                         )
                     except drive_uploader.DriveUploadError as exc:
                         errors.append(
@@ -347,6 +274,15 @@ class SignJobService:
                         continue
 
                     folder_index[upload_name] = new_drive_id
+
+                    # 3. DB insert — only after both GCS and Drive have succeeded.
+                    await self._insert_cert(
+                        semester_id=job.semester_id,
+                        dni=dni,
+                        gcs_path=gcs_path,
+                        file_size=len(signed_pdf),
+                    )
+
                     signed += 1
                     unflushed += 1
 
@@ -371,10 +307,9 @@ class SignJobService:
             await self._flush_progress(job_id, signed, skipped, errored, errors)
             await self._mark_completed(job_id)
             log.info(
-                "Sign job %s done: signed=%d skipped=%d errors=%d",
+                "Sign job %s done: signed=%d errors=%d",
                 job_id,
                 signed,
-                skipped,
                 errored,
             )
         except Exception:
@@ -402,42 +337,22 @@ class SignJobService:
             pngs[str(sig.id)] = data
         return pngs
 
-    async def _get_cert(
-        self, semester_id: str, dni: str
-    ) -> PublicCertificate | None:
-        async with self._session_factory() as session:
-            result = await session.execute(
-                select(PublicCertificate).where(
-                    PublicCertificate.semester_id == semester_id,
-                    PublicCertificate.dni == dni,
-                )
-            )
-            return result.scalar_one_or_none()
-
-    async def _upsert_cert(
+    async def _insert_cert(
         self,
         *,
         semester_id: str,
         dni: str,
         gcs_path: str,
         file_size: int,
-        existing: PublicCertificate | None,
     ) -> None:
         async with self._session_factory() as session:
-            if existing is not None:
-                cert = await session.get(PublicCertificate, existing.id)
-                if cert is not None:
-                    cert.source = "signed"
-                    cert.gcs_path = gcs_path
-                    cert.file_size = file_size
-                    await session.commit()
-                    return
             session.add(
                 PublicCertificate(
                     semester_id=semester_id,
                     dni=dni,
                     gcs_path=gcs_path,
                     source="signed",
+                    document_type="anses",
                     is_visible=True,
                     file_size=file_size,
                 )
@@ -526,48 +441,56 @@ async def _maybe_flush(
 async def sweep_stuck_sign_jobs(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> int:
-    """Mark stale 'running' sign jobs as failed. Returns count swept."""
+    """Mark stale 'running' and orphaned 'pending' sign jobs as failed.
+
+    'pending' matters as much as 'running': a job whose background task
+    dies before it flips the row to 'running' — an instance restart, or a
+    DB error on the task's first query — leaves the row pending forever,
+    and submit_* then rejects every retry with 409. Returns count swept.
+    """
     from datetime import timedelta
 
-    threshold = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(
-        minutes=settings.stuck_job_threshold_minutes
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    running_cutoff = now - timedelta(minutes=settings.stuck_job_threshold_minutes)
+    pending_cutoff = now - timedelta(
+        minutes=settings.stuck_pending_job_threshold_minutes
     )
     swept = 0
     async with session_factory() as session:
         result = await session.execute(
             select(SignJob).where(
-                SignJob.status == "running",
-                SignJob.started_at < threshold,
+                or_(
+                    and_(
+                        SignJob.status == "running",
+                        SignJob.started_at < running_cutoff,
+                    ),
+                    and_(
+                        SignJob.status == "pending",
+                        SignJob.started_at < pending_cutoff,
+                    ),
+                )
             )
         )
         for job in result.scalars().all():
-            job.status = "failed"
-            job.completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            minutes = (
+                settings.stuck_job_threshold_minutes
+                if job.status == "running"
+                else settings.stuck_pending_job_threshold_minutes
+            )
             existing = list(job.error_details or [])
             existing.append(
                 {
                     "error": (
                         f"Job marked failed by stuck-job sweeper "
-                        f"(running > {settings.stuck_job_threshold_minutes} min)"
+                        f"({job.status} > {minutes} min)"
                     )
                 }
             )
             job.error_details = existing
+            job.status = "failed"
+            job.completed_at = now
             swept += 1
         if swept > 0:
             await session.commit()
             log.warning("Stuck-job sweeper marked %d sign jobs as failed", swept)
     return swept
-
-
-def _mode_summary(mode: str, collision_count: int) -> str:
-    if mode == "skip_existing":
-        return f"{collision_count} cert(s) ya existen y serán omitidos."
-    if mode == "override":
-        return f"{collision_count} cert(s) ya existen y serán reemplazados (GCS + DB + Drive)."
-    if mode == "append":
-        return (
-            f"{collision_count} cert(s) ya existen; "
-            "se añadirá una copia firmada con sufijo numérico en Drive."
-        )
-    return ""

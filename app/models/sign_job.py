@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import JSON, Enum, ForeignKey, Index, Integer, String, func
+from sqlalchemy import Enum, JSON, ForeignKey, Index, Integer, String, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -11,28 +11,27 @@ from app.models.import_job import ImportJobStatus
 # JSONType: JSONB on Postgres, plain JSON on SQLite (for unit tests).
 JSONType = JSON().with_variant(JSONB(), "postgresql")
 
-SignJobMode = Enum(
-    "override",
-    "append",
-    "skip_existing",
-    name="sign_job_mode",
+SignJobType = Enum(
+    "anses_sign", "caja_publish", "caja_local_sign",
+    name="sign_job_type",
+    create_type=False,
 )
 
 
 class SignJob(Base):
     """A single sign-and-upload job.
 
-    The admin uploads unsigned PDFs, selects one or more consul signatures,
-    and triggers a job. The job signs each PDF (stamping the chosen signature
-    + the consulate seal), writes the result to GCS + Cloud SQL, and uploads
-    it to a destination Drive folder.
+    Supports three job types (set via job_type column after migration 005):
+      anses_sign      — sign PDFs and publish to Drive + GCS + DB (Path C)
+      caja_publish    — publish pre-signed Caja PDFs without signing (Path B)
+      caja_local_sign — sign Caja PDFs and return a ZIP download (Path A)
 
     Mirrors the ImportJob pattern: background execution, batched progress
     flushes, same four-state lifecycle (pending → running → completed/failed).
 
     `signature_ids` stores the rotation order as determined by random.sample()
     at job start (not just the set of selected IDs), so the job is fully
-    reproducible from DB state alone.
+    reproducible from DB state alone. Nullable for caja_publish (no signing).
     """
 
     __tablename__ = "sign_jobs"
@@ -50,20 +49,15 @@ class SignJob(Base):
 
     drive_folder_id: Mapped[str] = mapped_column(String(255), nullable=False)
 
-    # Ordered array of signature UUID strings — the rotation sequence
-    # established by random.sample() at job start. Workers index into this
-    # list using the atomic rotation counter in SignJobService.
-    signature_ids: Mapped[list] = mapped_column(JSONType, nullable=False)
-
-    # How to handle a DNI that already exists in this semester:
-    #   override      → overwrite GCS/DB, delete+recreate the Drive file
-    #   append        → overwrite GCS/DB, upload a new Drive file with (N+1) suffix
-    #   skip_existing → leave everything untouched, count as skipped
-    mode: Mapped[str] = mapped_column(
-        SignJobMode,
+    job_type: Mapped[str] = mapped_column(
+        SignJobType,
         nullable=False,
-        server_default="skip_existing",
+        server_default="anses_sign",
     )
+
+    # Ordered array of signature UUID strings — the rotation sequence
+    # established by random.sample() at job start. Nullable for caja_publish.
+    signature_ids: Mapped[list | None] = mapped_column(JSONType, nullable=True)
 
     # Four-state lifecycle, identical to ImportJob.
     status: Mapped[str] = mapped_column(
@@ -98,6 +92,8 @@ class SignJob(Base):
         nullable=False,
     )
     completed_at: Mapped[datetime | None] = mapped_column(nullable=True)
+
+    output_zip_url: Mapped[str | None] = mapped_column(String(2000), nullable=True)
 
     __table_args__ = (
         Index(

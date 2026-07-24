@@ -2,7 +2,7 @@
 
 Single-password admin scheme:
   1. Admin POSTs the password to /api/auth/login.
-  2. Server bcrypt-compares it to settings.admin_password_hash.
+  2. Server bcrypt-compares it to the hash from Secret Manager (or env var fallback).
   3. On match, server issues a JWT with `exp` claim.
   4. Client sends the JWT in the Authorization: Bearer header.
   5. require_admin dependency verifies the JWT on every admin request.
@@ -10,6 +10,11 @@ Single-password admin scheme:
 No refresh tokens. On expiry, admin re-enters the password. For a
 single-admin internal tool, this is the simplest design that meets
 security needs.
+
+The password hash is read dynamically from Secret Manager (with a 60-second
+in-process cache) so a password reset takes effect without redeploying Cloud Run.
+Falls back to settings.admin_password_hash for local dev where Secret Manager
+is unreachable.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -27,22 +32,28 @@ _JWT_SUBJECT = "admin"
 
 
 def authenticate_admin(password: str) -> bool:
-    """Compare a plaintext password against the configured bcrypt hash.
+    """Compare a plaintext password against the bcrypt hash.
 
-    Constant-time via bcrypt.checkpw. Returns False (rather than raising)
-    on any failure, so the caller can decide how to respond.
+    Reads the hash from Secret Manager with a 60-second cache so password
+    resets take effect quickly without a Cloud Run restart. Falls back to
+    the env-var hash for local development.
     """
-    if not settings.admin_password_hash:
+    try:
+        from app.services.secret_manager_client import get_latest
+        hash_value = get_latest(settings.admin_password_hash_secret_name)
+    except Exception:
+        # Fallback for local dev where Secret Manager is not reachable.
+        hash_value = settings.admin_password_hash
+
+    if not hash_value:
         return False
 
     try:
         return bcrypt.checkpw(
             password.encode("utf-8"),
-            settings.admin_password_hash.encode("utf-8"),
+            hash_value.encode("utf-8"),
         )
     except (ValueError, TypeError):
-        # Malformed hash in config — treat as auth failure rather than
-        # surfacing a 500 (which would leak that the hash is malformed).
         return False
 
 

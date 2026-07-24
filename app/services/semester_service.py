@@ -16,7 +16,7 @@ import uuid
 from datetime import date
 from typing import Protocol
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Semester
@@ -109,44 +109,79 @@ class SemesterService:
             )
 
         existing = await self.session.get(Semester, id)
-        if existing is not None:
+        if existing is not None and existing.status != "deleted":
             raise ValueError(f"Semester {id!r} already exists")
+        reusing = existing is not None
 
         _request_id = request_id or str(uuid.uuid4())
 
-        new_semester = Semester(
-            id=id,
-            label=label,
-            start_date=start_date,
-            end_date=end_date,
-            drive_folder_id=drive_folder_id,
-            status="active",
-            is_visible=True,
-        )
-        self.session.add(new_semester)
+        from app.services.visibility import apply_semester_visibility_change
 
-        demoted = await self._demote_previous_active(
-            before_date=start_date,
-            new_semester_id=id,
-        )
-        if demoted is not None:
-            log.info(
-                "Demoted previous active semester %s to inactive (triggered by new semester %s)",
-                demoted.id,
-                id,
-            )
-            # Cascade is_visible=False to all certs in the demoted semester,
-            # in the same transaction as the demotion itself.
-            from app.services.visibility import apply_semester_visibility_change
+        # Demote the current active semester BEFORE adding/modifying ours.
+        # Must happen before our semester enters the session so that any
+        # autoflush triggered by the SELECT does not INSERT/UPDATE our row
+        # before the demotion UPDATE, which would transiently violate the
+        # uq_semesters_one_active partial unique index.
+        demoted = await self._demote_previous_active(new_semester_id=id)
 
-            await apply_semester_visibility_change(
-                self.session,
-                demoted,
-                False,
-                actor=actor,
-                request_id=_request_id,
-                source="lifecycle",
+        if reusing:
+            # Re-creating a previously deleted semester: update the audit row
+            # in place (same PK) rather than inserting a fresh row.
+            # Two UPDATEs on the same table (demote→inactive, existing→active)
+            # have no guaranteed flush order in SQLAlchemy's unit of work, so
+            # flush the demotion explicitly before flipping existing→active to
+            # avoid transiently violating uq_semesters_one_active.
+            if demoted is not None:
+                log.info(
+                    "Demoted previous active semester %s to inactive "
+                    "(triggered by re-created semester %s)",
+                    demoted.id,
+                    id,
+                )
+                await apply_semester_visibility_change(
+                    self.session,
+                    demoted,
+                    False,
+                    actor=actor,
+                    request_id=_request_id,
+                    source="lifecycle",
+                )
+            await self.session.flush()  # push demotion before activating existing row
+            existing.label = label
+            existing.start_date = start_date
+            existing.end_date = end_date
+            existing.drive_folder_id = drive_folder_id
+            existing.status = "active"
+            existing.is_visible = True
+            new_semester = existing
+        else:
+            new_semester = Semester(
+                id=id,
+                label=label,
+                start_date=start_date,
+                end_date=end_date,
+                drive_folder_id=drive_folder_id,
+                status="active",
+                is_visible=True,
             )
+            self.session.add(new_semester)
+            if demoted is not None:
+                log.info(
+                    "Demoted previous active semester %s to inactive "
+                    "(triggered by new semester %s)",
+                    demoted.id,
+                    id,
+                )
+                # Cascade is_visible=False to all certs in the demoted semester,
+                # in the same transaction as the demotion itself.
+                await apply_semester_visibility_change(
+                    self.session,
+                    demoted,
+                    False,
+                    actor=actor,
+                    request_id=_request_id,
+                    source="lifecycle",
+                )
 
         # Commit the creation + demotion + cascade atomically.
         try:
@@ -154,6 +189,10 @@ class SemesterService:
         except Exception:
             await self.session.rollback()
             raise
+
+        # Reload server-side defaults (created_at, updated_at) so the caller
+        # can access them without triggering a sync lazy-load after commit.
+        await self.session.refresh(new_semester)
 
         # Best-effort age-out: find and hard-delete the pre-previous semester.
         # Runs in its own transaction inside `delete()`. Failures are logged
@@ -172,15 +211,29 @@ class SemesterService:
 
         return new_semester
 
-    async def delete(self, semester_id: str) -> None:
-        """Admin-initiated hard delete of a semester.
+    async def delete(self, semester_id: str) -> str | None:
+        """Admin-initiated delete of a semester.
 
-        Marks the semester's row as status='deleted' (audit trail),
-        deletes all public_certificates for it, then deletes all its
-        GCS objects.
+        If the semester is already deleted, returns None immediately
+        (idempotent no-op — safe for retries and concurrent requests).
 
-        Unconditional. The admin has explicitly chosen this. UI-level
-        guardrails (confirmation dialogs) belong in the frontend.
+        If the semester is active, promotes the most recent non-deleted
+        previous semester: sets its status to 'active' and is_visible to
+        True, then unconditionally flips all its certificates to
+        is_visible=True.
+
+        All DB mutations (delete + promote + cert visibility flip) are
+        committed in one atomic transaction. GCS cleanup is best-effort
+        outside the transaction, unchanged from before.
+
+        Under concurrent deletes (READ COMMITTED): a second concurrent
+        request will re-promote the same candidate (idempotent status
+        write) and re-flip already-visible certs (idempotent UPDATE).
+        Final state is consistent.
+
+        Returns:
+            The promoted semester's id, or None if no promotion occurred
+            (deleted semester was inactive, or no previous semester exists).
 
         Raises:
             ValueError: if no semester with this id exists.
@@ -189,8 +242,12 @@ class SemesterService:
         if semester is None:
             raise ValueError(f"Semester {semester_id!r} does not exist")
 
-        # Explicit delete of dependent certificates. We do not delete the
-        # semester row itself (PRD: keep as audit trail, status='deleted').
+        if semester.status == "deleted":
+            log.info("Semester %s is already deleted; no-op", semester_id)
+            return None
+
+        was_active = semester.status == "active"
+
         from app.models import PublicCertificate
 
         await self.session.execute(
@@ -199,6 +256,17 @@ class SemesterService:
             )
         )
         semester.status = "deleted"
+
+        promoted_id: str | None = None
+        if was_active:
+            candidate = await self._find_promotion_target(excluded_id=semester_id)
+            if candidate is not None:
+                promoted_id = await self._promote_to_active(candidate)
+            else:
+                log.info(
+                    "Semester %s deleted with no previous; system entering zero-active state",
+                    semester_id,
+                )
 
         try:
             await self.session.commit()
@@ -216,32 +284,83 @@ class SemesterService:
                 semester_id,
             )
 
+        return promoted_id
+
     # ------------------------------------------------------------------
     # Internal helpers — lifecycle transitions
     # ------------------------------------------------------------------
 
+    async def _find_promotion_target(self, *, excluded_id: str) -> Semester | None:
+        """Find the most recent non-deleted semester, excluding the given id.
+
+        Uses start_date.desc() to match the order returned by the admin
+        list endpoint. This ensures the semester the backend promotes is
+        exactly the one named in the frontend's confirmation dialog,
+        preventing a consent mismatch.
+        """
+        stmt = (
+            select(Semester)
+            .where(Semester.status != "deleted")
+            .where(Semester.id != excluded_id)
+            .order_by(Semester.start_date.desc())
+            .limit(1)
+        )
+        result = await self.session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def _promote_to_active(self, candidate: Semester) -> str:
+        """Promote a semester to active and make all its certs publicly visible.
+
+        Sets status='active' and is_visible=True on the semester, then
+        unconditionally bulk-updates all its certificates to is_visible=True.
+
+        The cert UPDATE is direct rather than through
+        apply_semester_visibility_change to bypass that function's no-op
+        guard — if candidate.is_visible were already True (possible if an
+        admin manually toggled an inactive semester visible), the guard
+        would skip the cert cascade. Promotion must be unconditional.
+
+        Does NOT commit. Caller owns the transaction.
+
+        Returns the promoted semester's id.
+        """
+        from app.models import PublicCertificate
+
+        candidate.status = "active"
+        candidate.is_visible = True
+
+        result = await self.session.execute(
+            update(PublicCertificate)
+            .where(PublicCertificate.semester_id == candidate.id)
+            .values(is_visible=True, updated_at=func.now())
+        )
+        cert_count = result.rowcount or 0
+        log.info(
+            "Promoted semester %s to active; flipped %d cert(s) to is_visible=True",
+            candidate.id,
+            cert_count,
+        )
+        return candidate.id
+
     async def _demote_previous_active(
         self,
         *,
-        before_date: date,
         new_semester_id: str,
     ) -> Semester | None:
-        """Find the currently-active semester whose end_date is before
-        the given date and flip it to inactive.
+        """Find the currently-active semester and flip it to inactive.
 
-        Date-based lookup rather than "most recently created" — robust
-        to out-of-order imports (e.g., retroactively importing an old
-        semester).
+        The original date filter (end_date < new_semester.start_date) was
+        removed when the partial unique index uq_semesters_one_active was
+        added. The index enforces at-most-one-active at the DB level, so
+        there is at most one candidate and its dates are irrelevant — it
+        must be demoted regardless to make room for the new semester.
 
-        Returns the demoted semester, or None if there was no prior
-        active semester to demote (bootstrap case).
+        Returns the demoted semester, or None (bootstrap: no prior active).
         """
         stmt = (
             select(Semester)
             .where(Semester.status == "active")
-            .where(Semester.end_date < before_date)
             .where(Semester.id != new_semester_id)
-            .order_by(Semester.end_date.desc())
             .limit(1)
         )
         result = await self.session.execute(stmt)

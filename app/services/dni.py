@@ -23,6 +23,10 @@ import re
 
 _DIGITS_RE = re.compile(r"\D+")
 
+# Allowed characters in a DNI filename stem: digits, dots, hyphens, whitespace.
+# Alphabetic characters indicate the file is not a certificate PDF.
+_VALID_STEM_RE = re.compile(r"^[\d.\-\s]*$")
+
 
 class InvalidDNIError(ValueError):
     """Raised when a string cannot be normalized to a valid DNI.
@@ -74,6 +78,29 @@ def normalize_dni(raw: str | None) -> str:
     )
 
 
+def normalize_caja_dni_from_filename(filename: str) -> str:
+    """Like normalize_dni_from_filename but handles the -caja suffix.
+
+    Caja PDFs are named ``{DNI}-caja.pdf``. Strips the suffix before
+    the strict stem check so ``08915244-caja.pdf`` → ``'08915244'``.
+    """
+    lower = filename.lower()
+    if lower.endswith(".pdf"):
+        stem = filename[: -len(".pdf")]
+    else:
+        stem = filename
+
+    if stem.lower().endswith("-caja"):
+        stem = stem[: -len("-caja")]
+
+    if not _VALID_STEM_RE.match(stem):
+        raise InvalidDNIError(
+            f"Filename stem contains non-DNI characters: {stem!r}"
+        )
+
+    return normalize_dni(stem)
+
+
 def normalize_dni_from_filename(filename: str) -> str:
     """Normalize a DNI extracted from a PDF filename.
 
@@ -108,5 +135,10 @@ def normalize_dni_from_filename(filename: str) -> str:
         stem = filename[: -len(".pdf")]
     else:
         stem = filename
+
+    if not _VALID_STEM_RE.match(stem):
+        raise InvalidDNIError(
+            f"Filename stem contains non-DNI characters: {stem!r}"
+        )
 
     return normalize_dni(stem)

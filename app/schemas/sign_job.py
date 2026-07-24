@@ -1,6 +1,5 @@
 import uuid
 from datetime import datetime
-from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -23,6 +22,9 @@ class SignJobResponse(BaseModel):
     `signed_count` means all three destinations were written: GCS + DB + Drive.
     A cert that signed successfully but failed Drive upload after all retries
     increments `error_count`, not `signed_count`.
+
+    `output_zip_url` is populated for caja_local_sign jobs on completion —
+    it holds a short-lived GCS signed URL for the admin to download the ZIP.
     """
 
     model_config = ConfigDict(from_attributes=True)
@@ -30,10 +32,7 @@ class SignJobResponse(BaseModel):
     id: uuid.UUID
     semester_id: str
     drive_folder_id: str
-    # Ordered list of signature UUIDs — the rotation sequence set at job
-    # start (random.sample result), not merely the selected IDs.
-    signature_ids: list[str]
-    mode: str
+    signature_ids: list[str] | None
     status: str
     total_files: int
     signed_count: int
@@ -42,6 +41,7 @@ class SignJobResponse(BaseModel):
     error_details: list[dict] | None
     started_at: datetime
     completed_at: datetime | None
+    output_zip_url: str | None = None
 
 
 class RotationEntry(BaseModel):
@@ -60,11 +60,7 @@ class SignJobPreviewResponse(BaseModel):
     it and either goes back to adjust inputs or confirms to start the job.
 
     `drive_folder_name` is the human-readable name fetched from the Drive
-    API — what the admin can actually recognise. The raw folder ID is shown
-    only as a fallback.
-
-    `collisions` is capped at 50 entries so the preview response stays
-    manageable even for large batches with many pre-existing certs.
+    API — what the admin can actually recognise.
     """
 
     file_count: int
@@ -72,21 +68,10 @@ class SignJobPreviewResponse(BaseModel):
     drive_folder_name: str
     drive_folder_valid: bool
     drive_folder_writable: bool
-    collision_count: int
-    collisions: list[str] = Field(
-        default_factory=list,
-        description="Filenames of colliding certs, capped at 50",
-    )
-    mode_action_summary: str
 
 
 class SignJobTriggerRequest(BaseModel):
-    """Extracted form fields for the sign job submit endpoint.
-
-    Files arrive as UploadFile objects handled by FastAPI; only the
-    non-file fields are captured here for validation convenience.
-    """
+    """Extracted form fields for the sign job submit endpoint."""
 
     drive_folder_id: str = Field(..., min_length=1, max_length=255)
     signature_ids: list[str] = Field(..., min_length=1)
-    mode: Literal["override", "append", "skip_existing"] = "skip_existing"

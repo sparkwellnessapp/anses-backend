@@ -74,9 +74,11 @@ class PublicCertificateResult(BaseModel):
     way the citizen retrieves the PDF — the GCS bucket is private.
     """
 
+    id: uuid.UUID  # stable identity — used as React key on the frontend
     semester_id: str
     semester_label: str
     dni: str
+    document_type: str  # "anses" or "caja"
     download_url: str
     expires_at: datetime
 

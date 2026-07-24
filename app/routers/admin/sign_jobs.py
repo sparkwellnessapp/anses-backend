@@ -1,4 +1,4 @@
-"""Admin sign-job routes.
+"""Admin sign-job routes — Path C (ANSES sign and publish).
 
 Three-endpoint flow:
   1. POST /semesters/{id}/sign/preview  — sync preview, no DB writes
@@ -29,8 +29,6 @@ router = APIRouter(
     tags=["admin", "sign-jobs"],
     dependencies=[Depends(require_admin)],
 )
-
-_VALID_MODES = {"override", "append", "skip_existing"}
 
 
 def _parse_signature_ids(raw: str) -> list[str]:
@@ -74,19 +72,11 @@ async def preview_sign_job(
     files: Annotated[list[UploadFile], File()],
     drive_folder_id: Annotated[str, Form(min_length=1, max_length=255)],
     signature_ids: Annotated[str, Form()],
-    mode: Annotated[str, Form()] = "skip_existing",
 ) -> SignJobPreviewResponse:
-    """Return a preview summary — no DB/GCS writes.
-
-    The admin reviews the breakdown (file count, collision count, rotation
-    distribution, Drive folder info) before confirming the sign job.
-    """
+    """Return a preview summary — no DB/GCS writes."""
     sem = await session.get(Semester, semester_id)
     if sem is None:
         raise NotFoundError(f"Semester {semester_id!r} not found")
-
-    if mode not in _VALID_MODES:
-        raise ValidationError(f"mode must be one of {sorted(_VALID_MODES)}")
 
     sig_ids = _parse_signature_ids(signature_ids)
 
@@ -101,7 +91,6 @@ async def preview_sign_job(
         pdf_files=pdf_files,
         signature_ids=sig_ids,
         drive_folder_id=drive_folder_id,
-        mode=mode,
     )
 
 
@@ -121,7 +110,6 @@ async def submit_sign_job(
     files: Annotated[list[UploadFile], File()],
     drive_folder_id: Annotated[str, Form(min_length=1, max_length=255)],
     signature_ids: Annotated[str, Form()],
-    mode: Annotated[str, Form()] = "skip_existing",
 ) -> SignJobResponse:
     """Start a sign-and-upload job for the given semester.
 
@@ -132,12 +120,9 @@ async def submit_sign_job(
     if sem is None:
         raise NotFoundError(f"Semester {semester_id!r} not found")
 
-    if mode not in _VALID_MODES:
-        raise ValidationError(f"mode must be one of {sorted(_VALID_MODES)}")
-
     sig_ids = _parse_signature_ids(signature_ids)
 
-    # Semester-level lock: reject if a sign job is already in flight.
+    # Semester-level lock: reject if any sign job is already in flight.
     in_flight = (
         await session.execute(
             select(SignJob.id)
@@ -165,7 +150,6 @@ async def submit_sign_job(
         pdf_files=pdf_files,
         signature_ids=sig_ids,
         drive_folder_id=drive_folder_id,
-        mode=mode,
     )
     return SignJobResponse.model_validate(job)
 
@@ -183,6 +167,8 @@ async def get_sign_job(
     """Poll a sign job's current status.
 
     Frontend polls every ~2 seconds until status ∈ {completed, failed}.
+    All three job types (anses_sign, caja_publish, caja_local_sign) use
+    this endpoint for polling.
     """
     job = await session.get(SignJob, job_id)
     if job is None:

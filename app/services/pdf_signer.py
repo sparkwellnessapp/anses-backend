@@ -57,8 +57,9 @@ _STAMP_H: float = 95
 
 # Vertical position of the TOP edge of the SEAL rect, measured from the
 # top of the page (pt). The production cert page is ~596 pt tall (not A4).
-_STAMP_Y0: float = 345
-_STAMP_Y1: float = _STAMP_Y0 + _STAMP_H
+# Used for ANSES documents. Caja documents use a different value (see stamp_pdf).
+_STAMP_Y0_ANSES: float = 345
+_STAMP_Y0_CAJA: float = 500
 
 # Independent vertical offset for the SIGNATURE rect only (pt).
 # Negative = move up relative to the seal. Positive = move down.
@@ -79,6 +80,7 @@ def stamp_pdf(
     *,
     signature_png: bytes,
     seal_png: bytes,
+    document_type: str = "anses",
 ) -> bytes:
     """Stamp an unsigned PDF and return the stamped PDF bytes.
 
@@ -89,6 +91,7 @@ def stamp_pdf(
         pdf_bytes:     Raw bytes of the unsigned PDF.
         signature_png: Raw bytes of the consultant signature PNG.
         seal_png:      Raw bytes of the consulate seal PNG.
+        document_type: "caja" or "anses" — controls vertical stamp position.
 
     Returns:
         Raw bytes of the stamped PDF, ready for GCS upload.
@@ -100,6 +103,9 @@ def stamp_pdf(
     _validate_png(signature_png, "signature")
     _validate_png(seal_png, "seal")
 
+    stamp_y0 = _STAMP_Y0_CAJA if document_type == "caja" else _STAMP_Y0_ANSES
+    stamp_y1 = stamp_y0 + _STAMP_H
+
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     page = doc[0]  # always stamp the first page
     pw = page.rect.width
@@ -110,15 +116,15 @@ def stamp_pdf(
 
     sig_rect = fitz.Rect(
         x0,
-        _STAMP_Y0 + _SIG_Y_OFFSET,
+        stamp_y0 + _SIG_Y_OFFSET,
         x0 + _SIG_W,
-        _STAMP_Y1 + _SIG_Y_OFFSET,
+        stamp_y1 + _SIG_Y_OFFSET,
     )
     seal_rect = fitz.Rect(
         x0 + _SIG_W + _PAIR_GAP,
-        _STAMP_Y0,
+        stamp_y0,
         x0 + _SIG_W + _PAIR_GAP + _SEAL_W,
-        _STAMP_Y1,
+        stamp_y1,
     )
 
     # Insert signature (left) then seal (right).

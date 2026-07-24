@@ -1,8 +1,8 @@
 """FastAPI application factory.
 
 Wires all the routers together, sets up CORS, error handlers, and the
-lifespan hook (startup runs the stuck-job sweeper; shutdown disposes
-the database engine).
+lifespan hook (startup runs the stuck-job sweeper and cleanup tasks;
+shutdown disposes the database engine).
 """
 
 import logging
@@ -15,21 +15,27 @@ from app.config import settings
 from app.database import SessionLocal, engine
 from app.errors import AppError, app_error_handler, unhandled_exception_handler
 from app.routers import auth, public
-from app.routers.admin import certificates, imports, seal, semesters, sign_jobs, signatures
+from app.routers.admin import (
+    certificates,
+    imports,
+    local_sign,
+    publish_jobs,
+    seal,
+    semesters,
+    sign_jobs,
+    signatures,
+)
 
 log = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Startup: sweep stuck import jobs. Shutdown: close DB engine."""
+    """Startup: sweep stuck jobs + clean up expired local-sign jobs. Shutdown: close DB engine."""
     log.info("Starting anses-public-api in %s mode", settings.environment)
 
-    # Sweep any running jobs that outlived their previous instance.
-    # See drive_importer.sweep_stuck_jobs for rationale.
     try:
         from app.services.drive_importer import sweep_stuck_jobs
-
         swept = await sweep_stuck_jobs(SessionLocal)
         if swept:
             log.warning("Startup sweep marked %d stuck import jobs as failed", swept)
@@ -38,12 +44,19 @@ async def lifespan(app: FastAPI):
 
     try:
         from app.services.sign_job_service import sweep_stuck_sign_jobs
-
         swept = await sweep_stuck_sign_jobs(SessionLocal)
         if swept:
             log.warning("Startup sweep marked %d stuck sign jobs as failed", swept)
     except Exception:
         log.exception("Sign stuck-job sweeper failed at startup")
+
+    try:
+        from app.services.local_sign_service import cleanup_expired_local_sign_jobs
+        deleted = await cleanup_expired_local_sign_jobs(SessionLocal)
+        if deleted:
+            log.info("Startup cleanup removed %d expired caja_local_sign jobs", deleted)
+    except Exception:
+        log.exception("Local-sign cleanup failed at startup")
 
     yield
 
@@ -62,8 +75,6 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
-    # CORS — only the configured frontend may call this API from a
-    # browser. Localhost:3000 is added in dev for local Next.js work.
     allowed_origins = [settings.frontend_url]
     if not settings.is_production:
         allowed_origins.extend(
@@ -72,13 +83,11 @@ def create_app() -> FastAPI:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=allowed_origins,
-        allow_credentials=False,  # we use Bearer tokens, not cookies
+        allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )
 
-    # Error handlers — keep the response shape consistent across all
-    # error paths, including unexpected ones.
     app.add_exception_handler(AppError, app_error_handler)
     app.add_exception_handler(Exception, unhandled_exception_handler)
 
@@ -90,6 +99,8 @@ def create_app() -> FastAPI:
     app.include_router(signatures.router)
     app.include_router(seal.router)
     app.include_router(sign_jobs.router)
+    app.include_router(local_sign.router)
+    app.include_router(publish_jobs.router)
     app.include_router(public.router)
 
     @app.get("/health", tags=["health"])

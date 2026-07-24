@@ -3,11 +3,10 @@
 Handles:
   - Folder validation (exists + writable)
   - Listing existing files in a folder (for collision detection)
-  - Subfolder discovery and DNI-range routing
   - Uploading a PDF with retry (3 attempts, 1s/2s/4s backoff)
   - Append-mode suffix numbering: finds the max N among files matching
     `^<stem> \\((\\d+)\\)\\.pdf$`, writes as `<stem> (N+1).pdf`
-  - Override-mode: delete the existing Drive file, then upload fresh
+    (macOS Finder style: first collision → (2), not (1))
 
 All Drive API calls are synchronous (`googleapiclient`). Callers
 async-wrap via `asyncio.to_thread`.
@@ -33,7 +32,7 @@ log = logging.getLogger(__name__)
 
 # drive scope (full) is required to:
 #  - list files in a shared folder the app didn't create
-#  - delete files in override mode uploaded by other means
+#  - delete files uploaded by other means
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
 
 
@@ -128,110 +127,20 @@ def list_files_in_folder(credentials: Any, folder_id: str) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# Subfolder discovery and DNI-range routing
-# ---------------------------------------------------------------------------
-
-# Matches folder names like "DNI 07.000.000 a 09.999.999" (case-insensitive).
-_RANGE_RE = re.compile(r"dni\s+([\d.]+)\s+a\s+([\d.]+)")
-
-
-def _dotted_to_int(dotted: str) -> int:
-    """'07.915.255' → 7915255 (strip dots and parse)."""
-    return int(dotted.replace(".", ""))
-
-
-def list_subfolders(credentials: Any, folder_id: str) -> list[dict]:
-    """Return all immediate sub-folder descriptors inside folder_id.
-
-    Each dict has keys: id, name.
-    Sub-folders without a parseable DNI range are still returned so the
-    caller can log or ignore them.
-    """
-    service = _build_service(credentials)
-    resp = (
-        service.files()
-        .list(
-            q=(
-                f"'{folder_id}' in parents and trashed=false"
-                " and mimeType='application/vnd.google-apps.folder'"
-            ),
-            fields="files(id, name)",
-            pageSize=100,
-            supportsAllDrives=True,
-            includeItemsFromAllDrives=True,
-        )
-        .execute()
-    )
-    return resp.get("files", [])
-
-
-def build_subfolder_range_map(
-    subfolders: list[dict],
-) -> list[tuple[int, int, str]]:
-    """Parse DNI ranges from sub-folder names.
-
-    Returns a list of (start_int, end_int, folder_id) sorted by start_int.
-    Sub-folders whose names don't match the expected pattern are skipped.
-
-    Example input name: "DNI 07.000.000 a 09.999.999"
-    → (7_000_000, 9_999_999, "<folder_id>")
-    """
-    ranges: list[tuple[int, int, str]] = []
-    for sf in subfolders:
-        m = _RANGE_RE.search(sf["name"].lower())
-        if not m:
-            log.debug("build_subfolder_range_map: skipping %r (no DNI range)", sf["name"])
-            continue
-        try:
-            start = _dotted_to_int(m.group(1))
-            end = _dotted_to_int(m.group(2))
-        except ValueError:
-            log.debug("build_subfolder_range_map: cannot parse range in %r", sf["name"])
-            continue
-        ranges.append((start, end, sf["id"]))
-
-    ranges.sort(key=lambda t: t[0])
-    return ranges
-
-
-def route_to_subfolder(
-    range_map: list[tuple[int, int, str]],
-    dni: str,
-    fallback_folder_id: str,
-) -> str:
-    """Return the Drive folder ID where a certificate with this DNI belongs.
-
-    Args:
-        range_map:         Sorted list from build_subfolder_range_map.
-        dni:               8-digit zero-padded DNI string, e.g. "07915255".
-        fallback_folder_id: Returned when dni falls outside all ranges.
-    """
-    try:
-        dni_int = int(dni)
-    except ValueError:
-        return fallback_folder_id
-
-    for start, end, folder_id in range_map:
-        if start <= dni_int <= end:
-            return folder_id
-
-    log.warning("route_to_subfolder: DNI %s not in any range, using parent folder", dni)
-    return fallback_folder_id
-
-
-# ---------------------------------------------------------------------------
-# Suffix numbering for append mode
+# Suffix numbering for always-append mode
 # ---------------------------------------------------------------------------
 
 
 def _next_append_name(existing_names: set[str], base_name: str) -> str:
     """Compute the next append-mode filename.
 
-    Given existing_names = {"cert.pdf", "cert (1).pdf", "cert (3).pdf"}
-    and base_name = "cert.pdf", returns "cert (4).pdf" (max N=3, so N+1=4).
+    Follows macOS Finder numbering: the first collision produces (2), not (1).
+
+    Given existing_names = {"cert.pdf", "cert (2).pdf", "cert (3).pdf"}
+    and base_name = "cert.pdf", returns "cert (4).pdf".
 
     If base_name itself is not in existing_names, returns base_name unchanged
-    (no collision — append mode writes without suffix).
+    (no collision — write without suffix).
     """
     if base_name not in existing_names:
         return base_name
@@ -247,7 +156,10 @@ def _next_append_name(existing_names: set[str], base_name: str) -> str:
             if n > max_n:
                 max_n = n
 
-    return f"{stem} ({max_n + 1}).pdf"
+    # macOS Finder: if no numbered variants exist (max_n=0), treat N=1 as the
+    # baseline so the first collision produces (2), not (1).
+    effective_n = max(1, max_n)
+    return f"{stem} ({effective_n + 1}).pdf"
 
 
 # ---------------------------------------------------------------------------
@@ -281,10 +193,6 @@ def _upload_once(
     return result["id"]
 
 
-def _delete_file(service: Any, file_id: str) -> None:
-    service.files().delete(fileId=file_id, supportsAllDrives=True).execute()
-
-
 class DriveUploadError(RuntimeError):
     """Raised when all retry attempts are exhausted."""
 
@@ -295,14 +203,8 @@ def upload_pdf(
     folder_id: str,
     filename: str,
     pdf_bytes: bytes,
-    existing_file_id: str | None = None,
 ) -> str:
     """Upload a PDF to Drive with retries.
-
-    If existing_file_id is given (override mode), the existing file is
-    deleted first, then the new file is uploaded. Deletion is attempted
-    once (failure is logged, not retried — the upload still proceeds so
-    we don't lose the new content).
 
     Returns:
         The Drive file ID of the newly created file.
@@ -311,16 +213,6 @@ def upload_pdf(
         DriveUploadError: After 3 failed attempts.
     """
     service = _build_service(credentials)
-
-    if existing_file_id is not None:
-        try:
-            _delete_file(service, existing_file_id)
-        except Exception:
-            log.warning(
-                "upload_pdf: failed to delete existing Drive file %s (override mode); "
-                "proceeding with upload anyway",
-                existing_file_id,
-            )
 
     last_exc: Exception | None = None
     for attempt, delay in enumerate((*_RETRY_DELAYS, None), start=1):
@@ -332,7 +224,6 @@ def upload_pdf(
             status = getattr(getattr(exc, "resp", None), "status", None)
             if status is not None:
                 status = int(status)
-            # Log the full error body so the Google error message is visible.
             body = getattr(exc, "content", None) or getattr(exc, "reason", None)
             retryable = status in _RETRYABLE_CODES if status is not None else True
             if not retryable or delay is None:

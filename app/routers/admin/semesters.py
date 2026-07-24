@@ -13,6 +13,7 @@ from app.errors import ConflictError, NotFoundError, ValidationError
 from app.models import PublicCertificate, Semester
 from app.schemas.semester import (
     SemesterCreate,
+    SemesterDeleteResponse,
     SemesterResponse,
     SemesterUpdate,
 )
@@ -173,19 +174,25 @@ async def update_semester(
     return _to_response(sem, count)
 
 
-@router.delete("/{semester_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{semester_id}", response_model=SemesterDeleteResponse)
 async def delete_semester(
     semester_id: str,
     session: Annotated[AsyncSession, Depends(get_session)],
-) -> None:
-    """Hard-delete a semester (admin-initiated).
+) -> SemesterDeleteResponse:
+    """Delete a semester (admin-initiated).
 
     Marks status='deleted', removes all public_certificates rows, and
     deletes all GCS objects under public/{semester_id}/. Audit row
     remains.
+
+    If the deleted semester was active, automatically promotes the most
+    recent non-deleted previous semester to active and flips all its
+    certificates to is_visible=True. Returns the promoted semester's id
+    (or null) so the caller can surface the outcome to the admin.
     """
     service = SemesterService(session=session)
     try:
-        await service.delete(semester_id)
+        promoted_id = await service.delete(semester_id)
     except ValueError as exc:
         raise NotFoundError(str(exc))
+    return SemesterDeleteResponse(promoted_semester_id=promoted_id)

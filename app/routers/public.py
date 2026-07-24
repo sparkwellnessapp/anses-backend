@@ -79,9 +79,11 @@ async def lookup_by_dni(
     async def _make_result(cert: PublicCertificate, sem: Semester) -> PublicCertificateResult:
         url = await asyncio.to_thread(generate_signed_url, cert.gcs_path)
         return PublicCertificateResult(
+            id=cert.id,
             semester_id=sem.id,
             semester_label=sem.label,
             dni=cert.dni,
+            document_type=cert.document_type,
             download_url=url,
             expires_at=expires_at,
         )

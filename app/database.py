@@ -1,5 +1,7 @@
 from collections.abc import AsyncIterator
 
+import asyncpg.exceptions
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
@@ -13,12 +15,40 @@ from app.config import settings
 # pool handles concurrent requests well for this workload.
 engine = create_async_engine(
     settings.database_url,
-    # `echo=True` for SQL debugging in local dev; off in production.
     echo=not settings.is_production,
-    # Keep connections healthy across Cloud SQL's idle timeout (8h by
-    # default). Ping before checkout if a connection has been idle.
     pool_pre_ping=True,
+    # Sized against Supabase's *session* pooler (port 5432), which pins one
+    # server backend per client connection for that connection's lifetime.
+    # Ceiling is pool_size + max_overflow per Cloud Run instance; the
+    # service runs at maxScale=1, so 15 connections total.
+    #
+    # Do NOT point this at the transaction pooler (port 6543). There,
+    # connections are multiplexed onto shared backends and asyncpg's
+    # per-connection prepared-statement names (__asyncpg_stmt_80__, ...)
+    # collide across clients — DuplicatePreparedStatementError. Session
+    # mode is what makes the default statement caching below safe.
+    pool_size=5,
+    max_overflow=10,
 )
+
+
+@event.listens_for(engine.sync_engine, "handle_error")
+def _handle_asyncpg_pgbouncer_error(context: object) -> None:
+    # PgBouncer transaction mode can cause two prepared-statement errors
+    # that SQLAlchemy does not classify as disconnects by default:
+    #   - InvalidSQLStatementNameError  (statement evicted from backend)
+    #   - DuplicatePreparedStatementError (name collision on reconnect)
+    # Marking them as disconnects tells the pool to discard the bad
+    # connection and transparently retry checkout with a fresh one.
+    if isinstance(
+        context.original_exception,  # type: ignore[union-attr]
+        (
+            asyncpg.exceptions.InvalidSQLStatementNameError,
+            asyncpg.exceptions.DuplicatePreparedStatementError,
+        ),
+    ):
+        context.is_disconnect = True  # type: ignore[union-attr]
+
 
 # `expire_on_commit=False` is important for async: it prevents SQLAlchemy
 # from trying to re-fetch attributes on committed objects after the

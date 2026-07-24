@@ -254,39 +254,6 @@ async def bulk_update_visibility(
     return CertificateBulkResponse(affected=result.rowcount or 0)
 
 
-@router.delete("/{certificate_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_certificate(
-    certificate_id: uuid.UUID,
-    session: Annotated[AsyncSession, Depends(get_session)],
-) -> None:
-    """Hard-delete a single certificate: GCS object + DB row.
-
-    GCS deletion is best-effort (matches the lifecycle convention).
-    """
-    cert = await session.get(PublicCertificate, certificate_id)
-    if cert is None:
-        raise NotFoundError(f"Certificate {certificate_id} not found")
-
-    gcs_path = cert.gcs_path
-
-    await session.delete(cert)
-    await session.commit()
-
-    # Best-effort GCS cleanup. Single-object equivalent of delete_prefix.
-    import asyncio
-    import logging
-
-    log = logging.getLogger(__name__)
-    try:
-        # Reuse delete_prefix with the exact path — for a single object,
-        # this is one list + one delete call. Acceptable.
-        await asyncio.to_thread(gcs_delete_prefix, gcs_path)
-    except Exception:
-        log.exception(
-            "Failed to delete GCS object %s after DB row removal", gcs_path
-        )
-
-
 @router.delete("/bulk", response_model=CertificateBulkResponse)
 async def bulk_delete_certificates(
     body: CertificateBulkDeleteRequest,
@@ -319,3 +286,36 @@ async def bulk_delete_certificates(
             log.exception("Failed to delete GCS object %s", path)
 
     return CertificateBulkResponse(affected=result.rowcount or 0)
+
+
+@router.delete("/{certificate_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_certificate(
+    certificate_id: uuid.UUID,
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> None:
+    """Hard-delete a single certificate: GCS object + DB row.
+
+    GCS deletion is best-effort (matches the lifecycle convention).
+    """
+    cert = await session.get(PublicCertificate, certificate_id)
+    if cert is None:
+        raise NotFoundError(f"Certificate {certificate_id} not found")
+
+    gcs_path = cert.gcs_path
+
+    await session.delete(cert)
+    await session.commit()
+
+    # Best-effort GCS cleanup. Single-object equivalent of delete_prefix.
+    import asyncio
+    import logging
+
+    log = logging.getLogger(__name__)
+    try:
+        # Reuse delete_prefix with the exact path — for a single object,
+        # this is one list + one delete call. Acceptable.
+        await asyncio.to_thread(gcs_delete_prefix, gcs_path)
+    except Exception:
+        log.exception(
+            "Failed to delete GCS object %s after DB row removal", gcs_path
+        )
